@@ -344,29 +344,31 @@ func (q *request) details() {
 func (q *request) action() {
 	q.login(true)
 	p := q.owned(q.r.PathValue("slug"))
-	var in struct {
-		Target, CSV, Value string
-		ID                 int
-		Disabled           bool
-	}
-	decode(q.r, &in)
 	switch q.r.PathValue("op") {
 	case "status":
-		p.Disabled = in.Disabled
+		var in struct{ Disabled *bool }
+		decode(q.r, &in)
+		require(in.Disabled != nil, "请明确指定启停状态")
+		p.Disabled = *in.Disabled
 		q.update(p)
 	case "reset":
-		if in.Target == "" {
+		// An omitted target means a full reset. Explicit null must never clear data.
+		in := struct{ Target *string }{new(string)}
+		decode(q.r, &in)
+		require(in.Target != nil, "目标编号无效")
+		target := *in.Target
+		if target == "" {
 			q.exec("DELETE FROM hits WHERE slug=$1", p.Slug)
 			q.exec("DELETE FROM sticky WHERE slug=$1", p.Slug)
 			q.exec("UPDATE projects SET cursor=0 WHERE slug=$1", p.Slug)
 		} else {
-
-			q.exec("DELETE FROM exposures WHERE slug=$1 AND target=$2", p.Slug, in.Target)
-			q.exec("DELETE FROM sticky WHERE slug=$1 AND target=$2", p.Slug, in.Target)
+			require(slices.ContainsFunc(p.Targets, func(t Target) bool { return t.ID == target }), "目标不存在")
+			q.exec("DELETE FROM exposures WHERE slug=$1 AND target=$2", p.Slug, target)
+			q.exec("DELETE FROM sticky WHERE slug=$1 AND target=$2", p.Slug, target)
 		}
 	case "import", "discard", "edit-code", "clear-stock":
 		require(p.Kind == "codes", "仅适用于卡密")
-		q.changeStock(p, in.CSV, in.Value, in.ID)
+		q.changeStock(p)
 	default:
 		fail(404, "操作不存在")
 	}

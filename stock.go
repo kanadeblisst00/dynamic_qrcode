@@ -25,10 +25,12 @@ func (q *request) stock(p Project) []Code {
 	check(rs.Err())
 	return items
 }
-func (q *request) changeStock(p Project, data, value string, id int) {
+func (q *request) changeStock(p Project) {
 	switch q.r.PathValue("op") {
 	case "import":
-		r := csv.NewReader(strings.NewReader(strings.TrimPrefix(data, "\ufeff")))
+		var in struct{ CSV string }
+		decode(q.r, &in)
+		r := csv.NewReader(strings.NewReader(strings.TrimPrefix(in.CSV, "\ufeff")))
 		r.FieldsPerRecord = -1
 		var values []string
 		for {
@@ -48,13 +50,28 @@ func (q *request) changeStock(p Project, data, value string, id int) {
 		check(err)
 		require(count > 0, "没有新卡密，请检查内容或重复项")
 	case "edit-code":
+		var in struct {
+			ID    int
+			Value string
+		}
+		decode(q.r, &in)
+		value := strings.TrimSpace(in.Value)
 		require(value != "" && len(value) <= 512, "卡密长度无效")
-		r := q.exec("UPDATE stock SET value=$1 WHERE slug=$2 AND id=$3 AND claimant IS NULL", value, p.Slug, id)
+		r := q.exec("UPDATE stock SET value=$1 WHERE slug=$2 AND id=$3 AND claimant IS NULL", value, p.Slug, in.ID)
 		n, _ := r.RowsAffected()
 		require(n == 1, "卡密重复或已被领取")
 	case "discard":
-		q.exec("DELETE FROM stock WHERE slug=$1 AND id=$2 AND claimant IS NULL", p.Slug, id)
+		var in struct{ ID int }
+		decode(q.r, &in)
+		require(in.ID > 0, "请指定卡密")
+		res := q.exec("DELETE FROM stock WHERE slug=$1 AND id=$2 AND claimant IS NULL", p.Slug, in.ID)
+		n, err := res.RowsAffected()
+		check(err)
+		if n != 1 {
+			fail(409, "卡密已领取或不存在，请刷新库存")
+		}
 	case "clear-stock":
+		decode(q.r, &struct{}{})
 		q.exec("DELETE FROM stock WHERE slug=$1 AND claimant IS NULL", p.Slug)
 	}
 }

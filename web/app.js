@@ -35,12 +35,12 @@ function auth(state, page, token) {
   const op = !state.Ready ? 'setup' : Object.hasOwn(modes, page) ? page : 'login'
   const [title, note, submit] = modes[op]
   const input = (n, text, i, type = 'text', placeholder = text) =>
-    `<label>${text}<span class="input">${icon(i)}<input type="${type}" name="${n}" placeholder="${placeholder}" required ${type === 'password' ? 'minlength="10"' : ''} autocomplete="${type === 'password' ? (op === 'login' ? 'current-password' : 'new-password') : n === 'Email' ? 'email' : 'username'}">${type === 'password' ? `<button type="button" class="icon" id="show" aria-label="显示或隐藏密码">${icon('eye')}</button>` : ''}</span></label>`
+    `<label>${text}<span class="input">${icon(i)}<input type="${type}" name="${n}" placeholder="${placeholder}" required autocomplete="${type === 'password' ? (op === 'login' ? 'current-password' : 'new-password') : n === 'Email' ? 'email' : 'username'}">${type === 'password' ? `<button type="button" class="icon" id="show" aria-label="显示或隐藏密码">${icon('eye')}</button>` : ''}</span></label>`
   app.innerHTML = `<main class="auth"><section class="intro">${brand}<div class="intro-body"><img class="orbit" src="/web/orbit.svg" alt=""><h1>一个入口，连接更多可能。</h1><p>活码分流、短链管理与访问洞察，尽在一个工作台。</p></div><div class="intro-foot"><i></i> 引流宝 &nbsp; / &nbsp; 私域运营工作台</div></section>
  <section class="entry">${brand}<form><div class="eyebrow"><i></i> ${op === 'setup' ? '初始化工作台' : '账号中心'}</div><h1>${title}</h1><p>${note}</p>
  ${['login', 'register', 'setup'].includes(op) ? input('Name', '账号', 'account', 'text', '请输入账号') : ''}
  ${['register', 'setup', 'forgot'].includes(op) ? input('Email', '邮箱', 'mail', 'email', '请输入邮箱地址') : ''}
- ${op !== 'forgot' ? input('Password', '密码', 'lock', 'password', op === 'login' ? '请输入密码' : '至少 10 位字符') : ''}
+ ${op !== 'forgot' ? input('Password', '密码', 'lock', 'password', op === 'login' ? '请输入密码' : '10 至 72 字节') : ''}
  ${op === 'register' || (op === 'setup' && state.SetupToken) ? input('Token', op === 'setup' ? '初始化口令' : '邀请码', 'codes') : ''}
  <div class="error" role="alert"></div><button class="primary" type="submit">${submit} ${icon('arrow')}</button>
  <div class="spread">${op === 'login' ? '<a href="#register">邀请码注册</a><a href="#forgot">忘记密码？</a>' : op === 'setup' ? '<small>此账号可管理成员、权限和系统配置。</small>' : '<a href="#login">返回登录</a>'}${op === 'register' && state.BuyURL ? `<a href="${esc(state.BuyURL)}" target="_blank" rel="noopener">购买邀请码 ↗</a>` : ''}</div></form></section></main>`
@@ -132,7 +132,7 @@ async function render() {
     user.Admin || ['home', 'account'].includes(k) || user.Modules.split(',').includes(k)
   if (!Object.hasOwn(names, page) || !allowed(page)) page = 'home'
   const [projects, stats] = await Promise.all([
-    api('projects'),
+    page === 'home' || Object.hasOwn(descriptions, page) ? api('projects') : [],
     page === 'home' ? api('stats') : null,
   ])
   if (id !== generation) return

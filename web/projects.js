@@ -52,12 +52,13 @@ const modes = {
   device: '按访问设备',
 }
 const devices = {
-  '': '通用 / 其他',
+  '': '通用',
   iOS: 'iOS',
   Android: 'Android',
   Windows: 'Windows',
   Mac: 'macOS',
   Linux: 'Linux',
+  Other: '其他设备',
 }
 const number = (k, label, v = 0) => field(k, label, v, 'number', 'min="0" required')
 const image = (k, label, v) =>
@@ -126,7 +127,7 @@ export function edit(c, k, p = {}) {
         Version: p.Version,
         Targets: [],
         Repeat: !!v.Repeat,
-        Sticky: !!v.Sticky,
+        Sticky: multi ? !['list', 'carousel'].includes(v.Mode) && !!p.Sticky : !!v.Sticky,
         Notify: !!v.Notify,
         Disabled: !!p.Disabled,
         Expires: unix(v.Expires),
@@ -150,9 +151,9 @@ export function edit(c, k, p = {}) {
         'Landing',
         'Fallback',
       ])
-        project[key] = (v[key] || '').trim()
+        project[key] = (v[key] ?? p[key] ?? '').trim()
       for (const f of $$('fieldset', d)) {
-        const t = { ID: f.dataset.id }
+        const t = { ...p.Targets?.find((item) => item.ID === f.dataset.id), ID: f.dataset.id }
         for (const el of $$('[name]', f))
           t[el.name === 'TargetLimit' ? 'Limit' : el.name] =
             el.type === 'checkbox'
@@ -286,7 +287,10 @@ async function stock(c, p) {
     stock(c, p)
   }
   $('#csv', d).onchange = async (e) => {
-    $('textarea', d).value = await e.target.files[0].text()
+    const file = e.target.files[0]
+    if (!file) return
+    const input = $('textarea', d)
+    input.value = await file.text()
   }
   $('#import', d).onclick = () => change('import', { CSV: $('textarea', d).value })
   $('#clear', d).onclick = () => confirm('清空所有未领库存？') && change('clear-stock', {})

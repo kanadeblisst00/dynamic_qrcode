@@ -815,3 +815,57 @@ func TestBuiltinScheme(t *testing.T) {
 	link = "https://example.org"
 	f.call("POST", endpoint, input, 502)
 }
+
+func TestActionInputAndStockConflicts(t *testing.T) {
+	f := setup(t)
+	p := f.create(sample("short"))
+	path := "/api/projects/" + p.Slug + "/"
+	f.call("GET", "/s/"+p.Slug, nil, 302)
+	for _, body := range []any{nil, object{"Target": nil}, object{"Target": "missing"}, object{"ID": 1}} {
+		f.call("POST", path+"reset", body, 400)
+	}
+	if f.get(p.Slug).Hits != 1 {
+		t.Fatal("invalid reset changed statistics")
+	}
+	f.call("POST", path+"status", object{}, 400)
+	f.call("POST", path+"status", object{"Disabled": false}, 200)
+	c := f.create(Project{Kind: "codes", Title: "库存"})
+	path = "/api/projects/" + c.Slug + "/"
+	f.call("POST", path+"import", object{"CSV": "one\ntwo"}, 200)
+	f.call("POST", path+"edit-code", object{"ID": 2, "Value": "  "}, 400)
+	f.call("POST", "/claim/"+c.Slug, nil, 200)
+	f.call("POST", path+"discard", object{"ID": 1}, 409)
+	f.call("POST", path+"discard", object{"ID": 2}, 200)
+	f.call("POST", path+"discard", object{"ID": 2}, 409)
+}
+func TestAccountDefaultsAndQuota(t *testing.T) {
+	f := setup(t)
+	f.call("POST", "/api/manage/user", object{"User": User{Name: "paused", Email: "paused@example.org", Team: 1, Disabled: true}, "Password": pass}, 200)
+	f.call("POST", "/api/auth/login", object{"Name": "paused", "Password": pass}, 401)
+	api := *f
+	api.key = parsed[map[string]string](t, f.call("POST", "/api/keys", Key{Name: "single", Quota: 1, IP: "::ffff:127.0.0.1"}, 200))["Token"]
+	api.call("GET", "/api/state", nil, 200)
+	api.call("GET", "/api/projects", nil, 200)
+	api.call("GET", "/api/projects", nil, 429)
+}
+func TestCanonicalBlockedIP(t *testing.T) {
+	f := setup(t)
+	p := sample("short")
+	p.Blocked = []string{"::ffff:127.0.0.1"}
+	p = f.create(p)
+	f.call("GET", "/s/"+p.Slug, nil, 403)
+}
+
+func TestInvalidAdminChanges(t *testing.T) {
+	f := setup(t)
+	f.call("POST", "/api/manage/settings", object{"Settings": Settings{BuyURL: "https://example.org/buy"}}, 200)
+	for _, in := range []object{{}, {"Settings": nil}} {
+		f.call("POST", "/api/manage/settings", in, 400)
+	}
+	f.call("POST", "/api/manage/team", object{"Team": Team{ID: 99, Name: "missing", Domains: []string{}}}, 404)
+	f.call("POST", "/api/manage/user", object{"User": User{ID: 99, Team: 1, Email: "missing@example.org"}}, 404)
+	state := parsed[struct{ Settings Settings }](t, f.call("GET", "/api/state", nil, 200))
+	if state.Settings.BuyURL != "https://example.org/buy" || len(state.Settings.TeamDomains) > 0 {
+		t.Fatal("invalid change altered settings")
+	}
+}

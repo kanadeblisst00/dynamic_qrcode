@@ -119,7 +119,7 @@ func (q *request) state() {
 	var initialized bool
 	check(q.row("SELECT EXISTS(SELECT 1 FROM users)").Scan(&initialized))
 	data := object{"Ready": initialized, "BuyURL": q.settings.BuyURL, "Base": q.base, "SetupToken": os.Getenv("SETUP_TOKEN") != "", "SMTP": os.Getenv("SMTP_ADDR") != "", "WeChat": wxEnabled()}
-	if q.identify() && !q.apiKey {
+	if q.r.Header.Get("Authorization") == "" && q.identify() {
 		data["User"] = q.user
 		data["CanGenerateScheme"] = q.user.Admin && os.Getenv("MINI_APP_ID") != "" && os.Getenv("MINI_SECRET") != ""
 		settings := q.settings
@@ -158,14 +158,14 @@ func (q *request) throttle(s string, max int) {
 		fail(429, "尝试过于频繁，请稍后再试")
 	}
 }
-func (q *request) newUser(name, email, pass string, admin bool, team int, expires int64) int {
+func (q *request) newUser(name, email, pass string, admin, disabled bool, team int, expires int64) int {
 	require(username.MatchString(name), "账号应为 2 至 32 个文字、数字、点、下划线或短横线")
 	validateEmail(email)
 	var used bool
 	check(q.row("SELECT EXISTS(SELECT 1 FROM users WHERE lower(name)=lower($1) OR lower(email)=lower($2))", name, email).Scan(&used))
 	require(!used, "账号或邮箱已被使用")
 	var id int
-	check(q.row("INSERT INTO users(name,email,hash,admin,team,expires) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", name, email, password(pass), admin, team, expires).Scan(&id))
+	check(q.row("INSERT INTO users(name,email,hash,admin,disabled,team,expires) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id", name, email, password(pass), admin, disabled, team, expires).Scan(&id))
 	return id
 }
 func validateEmail(email string) {
@@ -192,13 +192,13 @@ func (q *request) auth() {
 			host, err := url.Parse("http://" + q.r.Host)
 			require(err == nil && net.ParseIP(ipOf(q.r)).IsLoopback() && isLocalURL(u) && isLocalURL(host) && host.Port() == u.Port(), "首次远程部署请设置 SETUP_TOKEN，或通过本机地址完成初始化")
 		}
-		id = q.newUser(in.Name, in.Email, in.Password, true, 1, 0)
+		id = q.newUser(in.Name, in.Email, in.Password, true, false, 1, 0)
 	case "register":
 		q.throttle("register", 15)
 		res := q.exec("DELETE FROM tokens WHERE kind='invite' AND hash=$1 AND expires>$2", digest(in.Token), q.unix())
 		n, _ := res.RowsAffected()
 		require(n == 1, "邀请码无效或已过期")
-		id = q.newUser(in.Name, in.Email, in.Password, false, 1, 0)
+		id = q.newUser(in.Name, in.Email, in.Password, false, false, 1, 0)
 	case "login":
 		q.throttle("login", 30)
 		var hash string
@@ -260,6 +260,9 @@ func (q *request) keys() {
 		return
 	}
 	require(k.Name != "" && len(k.Name) <= 100 && k.Quota >= 0 && (k.Expires == 0 || k.Expires > q.unix()) && (k.IP == "" || net.ParseIP(k.IP) != nil), "请检查名称、额度、到期时间和 IP 地址")
+	if k.IP != "" {
+		k.IP = net.ParseIP(k.IP).String()
+	}
 	t := token(32)
 	q.exec("INSERT INTO tokens(hash,kind,owner,name,quota,expires,ip) VALUES($1,'api',$2,$3,$4,$5,$6)", digest(t), q.user.ID, k.Name, k.Quota, k.Expires, k.IP)
 	q.send(object{"Token": t})
@@ -291,15 +294,17 @@ func (q *request) manage() {
 		User     User
 		Password string
 		Team     Team
-		Settings Settings
+		Settings *Settings
 	}
 	decode(q.r, &in)
-	u, t, s := in.User, in.Team, in.Settings
+	u, t := in.User, in.Team
 	switch q.r.PathValue("op") {
 	case "invite":
 		q.send(object{"Token": q.token("invite", q.user.ID, 7*86400)})
 		return
 	case "settings":
+		require(in.Settings != nil, "请提交系统设置")
+		s := *in.Settings
 		require(s.ImageBase == "" || origin(s.ImageBase), "图片域名只能包含协议、主机和端口")
 		require(s.BuyURL == "" || httpURL(s.BuyURL), "请填写完整的购买链接")
 		require(len(s.Domains) <= 100, "域名数量过多")
@@ -323,13 +328,16 @@ func (q *request) manage() {
 		check(q.row("SELECT count(*) FROM teams WHERE id=$1", u.Team).Scan(&n))
 		require(n == 1, "用户组不存在")
 		if u.ID == 0 {
-			q.newUser(u.Name, u.Email, in.Password, false, u.Team, u.Expires)
+			q.newUser(u.Name, u.Email, in.Password, false, u.Disabled, u.Team, u.Expires)
 		} else {
 			require(u.ID != q.user.ID, "不能在此修改自己的账号")
 			validateEmail(u.Email)
 			check(q.row("SELECT count(*) FROM users WHERE lower(email)=lower($1) AND id<>$2", u.Email, u.ID).Scan(&n))
 			require(n == 0, "邮箱已被占用")
-			q.exec("UPDATE users SET disabled=$1,team=$2,expires=$3,email=$4 WHERE id=$5 AND NOT admin", u.Disabled, u.Team, u.Expires, u.Email, u.ID)
+			updated := q.exec("UPDATE users SET disabled=$1,team=$2,expires=$3,email=$4 WHERE id=$5 AND NOT admin", u.Disabled, u.Team, u.Expires, u.Email, u.ID)
+			if n, _ := updated.RowsAffected(); n != 1 {
+				fail(404, "成员不存在或不可修改")
+			}
 			if in.Password != "" {
 				q.exec("UPDATE users SET hash=$1 WHERE id=$2 AND NOT admin", password(in.Password), u.ID)
 			}
@@ -349,7 +357,10 @@ func (q *request) manage() {
 		if t.ID == 0 {
 			check(q.row("INSERT INTO teams(name,modules,quota) VALUES($1,$2,$3) RETURNING id", t.Name, t.Modules, t.Quota).Scan(&t.ID))
 		} else {
-			q.exec("UPDATE teams SET name=$1,modules=$2,quota=$3 WHERE id=$4", t.Name, t.Modules, t.Quota, t.ID)
+			updated := q.exec("UPDATE teams SET name=$1,modules=$2,quota=$3 WHERE id=$4", t.Name, t.Modules, t.Quota, t.ID)
+			if n, _ := updated.RowsAffected(); n != 1 {
+				fail(404, "用户组不存在")
+			}
 		}
 		for _, d := range t.Domains {
 			require(slices.Contains(q.settings.Domains, d), "无效的授权域名")

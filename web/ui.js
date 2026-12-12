@@ -83,12 +83,12 @@ export async function api(path, method = 'GET', data) {
     headers: { 'X-YLB': '1', ...(upload ? {} : { 'Content-Type': 'application/json' }) },
     body: upload ? data : JSON.stringify(data),
   })
-  const json = await res.json().catch(() => ({ error: '网络错误，请检查服务' }))
+  const json = await res.json().catch(() => null)
   if (res.status === 401 && !path.startsWith('auth/') && document.querySelector('.workspace')) {
     location.replace('/#login')
     location.reload()
   }
-  if (!res.ok) throw Error(json.error)
+  if (!res.ok || json === null) throw Error(json?.error || '服务响应异常，请刷新后核对操作结果')
   return json
 }
 export const post = (path, data = {}) => api(path, 'POST', data)
@@ -119,7 +119,8 @@ export function modal(title, body, submit, label = '保存', id = 'dialog') {
     if (d.contains($('#toast'))) document.body.append($('#toast'))
   }
   if (!d.open) d.showModal()
-  if (submit)
+  if (!submit) $('form', d).onsubmit = (e) => e.preventDefault()
+  else
     bindForm($('form', d), async (v, f) => {
       await submit(v, f)
       if (d.contains(f)) d.close()

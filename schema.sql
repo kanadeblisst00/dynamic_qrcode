@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS tokens (
     ip text NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS user_tokens ON tokens (owner, kind);
+CREATE INDEX IF NOT EXISTS token_expiry ON tokens (expires) WHERE expires > 0;
 CREATE TABLE IF NOT EXISTS settings (
     id integer PRIMARY KEY,
     data jsonb NOT NULL

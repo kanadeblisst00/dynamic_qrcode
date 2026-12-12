@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"html/template"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -49,7 +50,8 @@ func (q *request) restriction(p Project, os, client string) bool {
 	if !active || p.Disabled || p.Expires != 0 && p.Expires <= q.unix() {
 		fail(410, "此项目已暂停或过期")
 	}
-	if slices.Contains(p.Blocked, ipOf(q.r)) {
+	ip := net.ParseIP(ipOf(q.r))
+	if ip != nil && slices.ContainsFunc(p.Blocked, func(entry string) bool { return ip.Equal(net.ParseIP(entry)) }) {
 		fail(403, "此来源不可访问")
 	}
 	mobile := os == "iOS" || os == "Android"
@@ -226,6 +228,9 @@ func (q *request) visit() {
 		}
 	}
 	q.commit()
+	if merged != nil && merged.Notify && !repeat && merged.Limit > 0 && merged.cursor+1 == merged.Limit {
+		go notify(merged.Title)
+	}
 	if p.Notify && !repeat && (p.Limit > 0 && p.Hits+1 == p.Limit || slices.ContainsFunc(options, func(t Target) bool { return t.Limit > 0 && t.Hits+1 == t.Limit })) {
 		go notify(p.Title)
 	}

@@ -47,6 +47,8 @@ async function init() {
   const claim = document.querySelector('#claim')
   if (claim)
     claim.onclick = async () => {
+      if (claim.disabled) return
+      claim.disabled = true
       try {
         const x = await send('/claim/' + root.dataset.slug, {})
         if (x) {
@@ -55,6 +57,8 @@ async function init() {
         }
       } catch (e) {
         message(e.message)
+      } finally {
+        claim.disabled = false
       }
     }
   const slides = document.querySelector('.carousel')

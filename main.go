@@ -80,10 +80,10 @@ func token(n int) string {
 }
 func digest(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 func encode(v any) string    { b, e := json.Marshal(v); check(e); return string(b) }
-func decode(r *http.Request, v any) {
+func decode[T any](r *http.Request, v *T) {
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	require(d.Decode(v) == nil && d.Decode(new(any)) == io.EOF, "请检查提交的字段与数据格式")
+	require(d.Decode(&v) == nil && v != nil && d.Decode(new(any)) == io.EOF, "请检查提交的字段与数据格式")
 }
 func reply(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -95,6 +95,9 @@ func ipOf(r *http.Request) string {
 		if ip := net.ParseIP(r.Header.Get("X-Real-IP")); ip != nil {
 			return ip.String()
 		}
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
 	}
 	return h
 }
@@ -209,7 +212,13 @@ func found(e error) bool {
 }
 func (q *request) begin() {
 	var e error
-	q.tx, e = q.db.BeginTx(q.r.Context(), nil)
+	var opts *sql.TxOptions
+	// Keep project data, statistics and stock in one snapshot across console reads.
+	// Bearer requests also write quota counters and need read-committed locking.
+	if q.r.Method == "GET" && strings.HasPrefix(q.r.URL.Path, "/api/") && q.r.Header.Get("Authorization") == "" {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	q.tx, e = q.db.BeginTx(q.r.Context(), opts)
 	check(e)
 	var raw string
 	stmt := "SELECT data FROM settings WHERE id=1"

@@ -130,14 +130,12 @@ async function members(c) {
           u.ID ? '重置密码 · 留空保持不变' : '密码',
           '',
           'password',
-          'minlength="10" autocomplete="new-password" ' + (u.ID ? '' : 'required'),
+          'autocomplete="new-password" ' + (u.ID ? '' : 'required'),
         ) +
         select('Team', '所在用户组', opts, u.Team) +
         field('Expires', '到期时间', iso(u.Expires), 'datetime-local') +
-        (u.ID
-          ? toggle('Disabled', '停用账号', u.Disabled) +
-            '<small>修改后会撤销此成员现有的会话和密钥。</small>'
-          : ''),
+        toggle('Disabled', '停用账号', u.Disabled) +
+        (u.ID ? '<small>修改后会撤销此成员现有的会话和密钥。</small>' : ''),
       (v) =>
         manage('user', {
           User: {
@@ -219,7 +217,7 @@ function settings(c) {
 function account(c) {
   c.main.innerHTML =
     heading('我的账号', esc(c.user.Name) + ' · ' + esc(c.user.Email)) +
-    `<form class="panel narrow"><h2>更改密码</h2>${field('Current', '当前密码', '', 'password', 'required') + field('Password', '新密码', '', 'password', 'minlength="10" required')}<small>更新密码后会撤销旧会话与 API 密钥。</small><div class="error"></div><button type="submit" class="primary">更新密码</button></form>`
+    `<form class="panel narrow"><h2>更改密码</h2>${field('Current', '当前密码', '', 'password', 'required') + field('Password', '新密码', '', 'password', 'required')}<small>更新密码后会撤销旧会话与 API 密钥。</small><div class="error"></div><button type="submit" class="primary">更新密码</button></form>`
   bindForm($('form', c.main), async (v) => {
     await post('auth/password', v)
     await c.refresh()

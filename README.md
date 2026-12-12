@@ -14,7 +14,7 @@ export DATABASE_URL='postgresql://ylb@127.0.0.1:5432/ylb?sslmode=disable'
 go run .
 ```
 
-打开 [本机工作台](http://127.0.0.1:8080/)，创建第一个管理员。首次初始化仅允许本机回环地址。远程初始化须在服务端设置随机的 `SETUP_TOKEN`，在首次创建表单输入同一口令，初始化后可移除。没有预置密码。管理员可在「成员权限」添加账号，或发放七天内单次有效的邀请码。
+打开 [本机工作台](http://127.0.0.1:8080/)，创建第一个管理员。首次初始化仅允许本机回环地址。远程初始化须在服务端设置随机的 `SETUP_TOKEN`，在首次创建表单输入同一口令，初始化后可移除。没有预置密码。密码长度为 10 至 72 个 UTF-8 字节。管理员可在「成员权限」添加账号，或发放七天内单次有效的邀请码。
 
 ### 测试与构建
 
@@ -93,8 +93,8 @@ curl -fsS http://127.0.0.1:8080/api/projects \
 | `POST /api/batch` | 提交 1 至 100 个短网址对象组成的数组，任一失败整批回滚。 |
 | `GET /api/projects/{slug}` | 返回 `Project` 与 `Visits`。 |
 | `PUT /api/projects/{slug}` | 提交修改后的完整 `Project`，保留 `Version` 和已有目标的 `ID`。版本冲突返回 409，应重新读取后合并修改。 |
-| `POST /api/projects/{slug}/status` | 发送 `{"Disabled":true}` 停用，发送 `false` 对应的布尔值可重新启用。 |
-| `POST /api/projects/{slug}/reset` | 发送 `{}` 清空项目访问统计，或发送 `{"Target":"目标 ID"}` 重置单个目标。 |
+| `POST /api/projects/{slug}/status` | 发送 `{"Disabled":true}` 停用，发送 `{"Disabled":false}` 重新启用。缺少布尔值会返回 400。 |
+| `POST /api/projects/{slug}/reset` | 发送 `{}` 清空项目访问统计，或发送 `{"Target":"目标 ID"}` 重置单个目标。无效目标、`null` 或其他操作的字段会返回 400。 |
 | `DELETE /api/projects/{slug}` | 永久删除所属项目和关联数据。 |
 
 公开项目使用 302 临时重定向以便随时切换目标。API 失败返回对应 HTTP 状态码及 `error` 文本。额度按成功提交的请求计数，0 表示不限额。
