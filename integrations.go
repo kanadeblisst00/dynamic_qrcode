@@ -14,6 +14,7 @@ import (
 	"net/smtp"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -125,8 +126,8 @@ func wxCall(path string, values url.Values) (string, int64) {
 		Expires int64 `json:"expires_in"`
 		ErrCode int
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&v) != nil || v.ErrCode != 0 || v.Expires <= 0 {
-		fail(502, "微信授权失败，请检查公众号凭据和服务器 IP 白名单")
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&v) != nil || v.ErrCode != 0 || v.Expires <= 0 {
+		fail(502, "微信授权失败，请检查应用凭据和服务器 IP 白名单")
 	}
 	if path == "token" && v.Token != "" {
 		return v.Token, v.Expires
@@ -158,7 +159,11 @@ func (q *request) signature() {
 	p := q.load(q.r.PathValue("slug"))
 	raw := q.r.URL.Query().Get("url")
 	u, e := url.Parse(raw)
-	require(wxEnabled() && p.Kind == "share" && !p.Disabled && e == nil && u.User == nil && slices.Contains([]string{q.base, p.Domain, p.Entry, p.Landing}, u.Scheme+"://"+u.Host) && (u.Path == "/s/"+p.Slug || u.Path == "/"+p.Slug), "请检查分享卡片的公开域名与配置")
+	require(wxEnabled() && (p.Kind == "share" || p.Kind == "external") && !p.Disabled && e == nil && u.User == nil && slices.Contains([]string{q.base, p.Domain, p.Entry, p.Landing}, u.Scheme+"://"+u.Host) && (u.Path == "/s/"+p.Slug || u.Path == "/"+p.Slug), "请检查分享卡片的公开域名与配置")
+	device, appName := source(q.r.UserAgent())
+	if !q.restriction(p, device, appName) {
+		fail(403, "此项目不允许从当前设备访问")
+	}
 	q.commit()
 	nonce := token(12)
 	timestamp := q.unix()
@@ -196,4 +201,68 @@ func (q *request) miniClaim() {
 	key := digest(id + ":" + identity.OpenID)
 	q.begin()
 	q.allocateCode("mini:"+key, "wx_"+key[:20])
+}
+
+// Credentials stay on the server. Only administrators may spend the configured
+// mini program's link quota. Generated links can be pasted into any external card.
+type miniAccess struct {
+	mu    sync.Mutex
+	value string
+	until int64
+}
+
+func (m *miniAccess) get(now int64) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.until <= now {
+		id, secret := os.Getenv("MINI_APP_ID"), os.Getenv("MINI_SECRET")
+		if id == "" || secret == "" {
+			fail(503, "小程序尚未配置")
+		}
+		access, life := wxCall("token", url.Values{"appid": {id}, "secret": {secret}, "grant_type": {"client_credential"}})
+		m.value, m.until = access, now+life-300
+	}
+	return m.value
+}
+
+var miniPath = regexp.MustCompile(`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`)
+
+func (q *request) miniScheme() {
+	q.admin()
+	var in struct{ Path, Query string }
+	decode(q.r, &in)
+	require(len(in.Path) <= 512 && miniPath.MatchString(in.Path), "请填写已发布的小程序页面路径，例如 pages/home/index")
+	_, err := url.ParseQuery(in.Query)
+	require(err == nil && len(in.Query) <= 1024 && !strings.ContainsAny(in.Query, "?# \t\n\r"), "请检查页面参数，参数值需进行 URL 编码")
+	q.throttle("scheme", 30)
+	q.commit()
+
+	access := q.mini.get(q.unix())
+	body := encode(object{"jump_wxa": object{"path": in.Path, "query": in.Query, "env_version": "release"}})
+	req, err := http.NewRequestWithContext(q.r.Context(), http.MethodPost, "https://api.weixin.qq.com/wxa/generatescheme?access_token="+url.QueryEscape(access), strings.NewReader(body))
+	check(err)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		fail(502, "无法连接微信接口")
+	}
+	defer res.Body.Close()
+	var result struct {
+		OpenLink string `json:"openlink"`
+		ErrCode  int    `json:"errcode"`
+	}
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&result) != nil {
+		fail(502, "生成失败，请检查微信接口状态")
+	}
+	if result.ErrCode == 40014 || result.ErrCode == 42001 {
+		q.mini.mu.Lock()
+		if q.mini.value == access {
+			q.mini.until = 0
+		}
+		q.mini.mu.Unlock()
+	}
+	if result.ErrCode != 0 || !strings.HasPrefix(result.OpenLink, "weixin://dl/") || !externalURL(result.OpenLink) {
+		fail(502, "生成失败，请核对小程序权限、路径及配额")
+	}
+	reply(q.w, object{"URL": result.OpenLink})
 }

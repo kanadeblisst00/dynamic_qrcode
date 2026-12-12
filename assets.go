@@ -21,7 +21,7 @@ func (q *request) assets() {
 	q.login(false)
 	q.allow("assets")
 	items := []Asset{}
-	rs := q.rows("SELECT id,name,length(content) FROM assets WHERE owner=? ORDER BY rowid DESC", q.user.ID)
+	rs := q.rows("SELECT id,name,length(content) FROM assets WHERE owner=$1 ORDER BY seq DESC", q.user.ID)
 	for rs.Next() {
 		var a Asset
 		check(rs.Scan(&a.ID, &a.Name, &a.Size))
@@ -57,7 +57,7 @@ func (q *request) upload() {
 		require(e == nil, "图片内容不完整")
 		id := token(16)
 		path := "/media/" + id
-		q.exec("INSERT INTO assets VALUES(?,?,?,?,?)", id, q.user.ID, name, mime, b)
+		q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", id, q.user.ID, name, mime, b)
 		items = append(items, Asset{id, name, q.imageURL(path), path, len(b)})
 	}
 	require(len(items) > 0, "请先选择图片")
@@ -68,15 +68,16 @@ func (q *request) deleteAsset() {
 	q.allow("assets")
 	id := q.r.PathValue("id")
 	var used bool
-	check(q.row("SELECT EXISTS(SELECT 1 FROM projects WHERE instr(data,?)>0)", "/media/"+id).Scan(&used))
+	check(q.row(`SELECT EXISTS(SELECT 1 FROM projects WHERE owner=$1 AND
+		(data->>'Cover'=$2 OR data->'Targets' @> jsonb_build_array(jsonb_build_object('Image',$2::text))))`, q.user.ID, "/media/"+id).Scan(&used))
 	require(!used, "素材正在使用，请先移除项目中的引用")
-	q.exec("DELETE FROM assets WHERE id=? AND owner=?", id, q.user.ID)
+	q.exec("DELETE FROM assets WHERE id=$1 AND owner=$2", id, q.user.ID)
 	q.send(object{})
 }
 func (q *request) media() {
 	var b []byte
 	var mime string
-	if !found(q.row("SELECT mime,content FROM assets WHERE id=?", q.r.PathValue("id")).Scan(&mime, &b)) {
+	if !found(q.row("SELECT mime,content FROM assets WHERE id=$1", q.r.PathValue("id")).Scan(&mime, &b)) {
 		fail(404, "图片不存在")
 	}
 	q.commit()

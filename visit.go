@@ -34,10 +34,10 @@ func source(ua string) (string, string) {
 }
 func (q *request) restriction(p Project, os, client string) bool {
 	var active bool
-	check(q.row(`SELECT EXISTS(SELECT 1 FROM users u JOIN teams t ON t.id=u.team WHERE u.id=? AND u.disabled=0 AND (expires=0 OR expires>?) AND (u.admin OR instr(','||t.modules||',',','||?||',')>0))`, p.Owner, q.unix(), p.Kind).Scan(&active))
+	check(q.row(`SELECT EXISTS(SELECT 1 FROM users u JOIN teams t ON t.id=u.team WHERE u.id=$1 AND NOT u.disabled AND (expires=0 OR expires>$2) AND (u.admin OR $3::text=ANY(string_to_array(t.modules,','))))`, p.Owner, q.unix(), p.Kind).Scan(&active))
 	if len(q.settings.TeamDomains) > 0 {
 		var owner User
-		if !owner.read(q.row(selectUsers+"WHERE u.id=?", p.Owner)) {
+		if !owner.read(q.row(selectUsers+"WHERE u.id=$1", p.Owner)) {
 			fail(410, "项目已失效")
 		}
 		for _, d := range p.domains() {
@@ -93,7 +93,7 @@ func (q *request) choose(p Project, device, visitor string) ([]Target, bool) {
 	specific := []Target{}
 	var previous string
 	if p.Sticky {
-		found(q.row("SELECT target FROM sticky WHERE slug=? AND visitor=? AND expires>?", p.Slug, visitor, q.unix()).Scan(&previous))
+		found(q.row("SELECT target FROM sticky WHERE slug=$1 AND visitor=$2 AND expires>$3", p.Slug, visitor, q.unix()).Scan(&previous))
 	}
 	for _, t := range p.Targets {
 		if t.Disabled {
@@ -134,15 +134,15 @@ func (q *request) choose(p Project, device, visitor string) ([]Target, bool) {
 		}
 	}
 	if p.Sticky && (p.Limit == 0 || p.Hits < p.Limit) {
-		q.exec("DELETE FROM sticky WHERE expires<=?", q.unix())
-		q.exec(`INSERT INTO sticky VALUES(?,?,?,?) ON CONFLICT(slug,visitor) DO UPDATE SET target=excluded.target,expires=excluded.expires`, p.Slug, visitor, options[i].ID, q.unix()+604800)
+		q.exec("DELETE FROM sticky WHERE expires<=$1", q.unix())
+		q.exec(`INSERT INTO sticky VALUES($1,$2,$3,$4) ON CONFLICT(slug,visitor) DO UPDATE SET target=excluded.target,expires=excluded.expires`, p.Slug, visitor, options[i].ID, q.unix()+604800)
 	}
 	return []Target{options[i]}, false
 }
 func (q *request) record(p Project, target, device, client, campaign string) string {
 	receipt := token(20)
-	q.exec(`INSERT INTO hits(slug,target,day,hour,at,ip,device,app,campaign,receipt) VALUES(?,?,?,?,?,?,?,?,?,?)`, p.Slug, target, q.nowTime.Format(time.DateOnly), q.nowTime.Hour(), q.unix(), ipOf(q.r), device, client, campaign, receipt)
-	q.exec("UPDATE projects SET cursor=cursor+1 WHERE slug=?", p.Slug)
+	q.exec(`INSERT INTO hits(slug,target,day,hour,at,ip,device,app,campaign,receipt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, p.Slug, target, q.nowTime.Format(time.DateOnly), q.nowTime.Hour(), q.unix(), ipOf(q.r), device, client, campaign, receipt)
+	q.exec("UPDATE projects SET cursor=cursor+1 WHERE slug=$1", p.Slug)
 	return receipt
 }
 func (q *request) visit() {
@@ -150,7 +150,7 @@ func (q *request) visit() {
 	if slug == "" || slug == "index.php" {
 		slug = q.r.URL.Query().Get("key")
 	}
-	p := q.load(slug)
+	p := q.lockProject(slug)
 	device, client := source(q.r.UserAgent())
 	if !q.restriction(p, device, client) {
 		q.unavailable(p, "请使用指定设备或应用访问")
@@ -169,7 +169,7 @@ func (q *request) visit() {
 			q.unavailable(p, "并流入口已达到上限")
 			return
 		}
-		dst := q.load(p.Merge)
+		dst := q.lockProject(p.Merge)
 		if dst.Owner != p.Owner || dst.Kind != "group" || !q.restriction(dst, device, client) {
 			fail(403, "并流目标不可用")
 		}
@@ -179,9 +179,18 @@ func (q *request) visit() {
 	}
 	// The cursor records all successful allocations since the last reset.
 	p.Hits = p.cursor
-	for i, t := range p.Targets {
-		if t.Limit > 0 {
-			check(q.row("SELECT count(*) FROM exposures WHERE slug=? AND target=?", p.Slug, t.ID).Scan(&p.Targets[i].Hits))
+	if slices.ContainsFunc(p.Targets, func(t Target) bool { return t.Limit > 0 }) {
+		rows := q.rows("SELECT target,count(*) FROM exposures WHERE slug=$1 GROUP BY target", p.Slug)
+		counts := make(map[string]int)
+		for rows.Next() {
+			var target string
+			var count int
+			check(rows.Scan(&target, &count))
+			counts[target] = count
+		}
+		check(rows.Err())
+		for i := range p.Targets {
+			p.Targets[i].Hits = counts[p.Targets[i].ID]
 		}
 	}
 	visitor := q.cookie("visitor")
@@ -209,9 +218,11 @@ func (q *request) visit() {
 		}
 		receipt = q.record(p, t.ID, device, client, campaign)
 		if len(options) > 0 {
-			for _, extra := range options {
-				q.exec("INSERT INTO exposures(slug,target,receipt) VALUES(?,?,?)", p.Slug, extra.ID, receipt)
+			targets := make([]string, len(options))
+			for i, extra := range options {
+				targets[i] = extra.ID
 			}
+			q.exec("INSERT INTO exposures(slug,target,receipt) SELECT $1,unnest($2::text[]),$3", p.Slug, targets, receipt)
 		}
 	}
 	q.commit()
@@ -243,7 +254,7 @@ func (q *request) visit() {
 	if cover == "" && len(options) > 0 {
 		cover = options[0].Image
 	}
-	render(q.w, 200, object{"P": p, "Items": options, "Cover": cover, "Receipt": receipt, "Online": online, "WX": wxEnabled() && p.Kind == "share", "Year": q.nowTime.Year()})
+	render(q.w, 200, object{"P": p, "Items": options, "Cover": cover, "Receipt": receipt, "Online": online, "WX": wxEnabled() && (p.Kind == "share" || p.Kind == "external"), "Year": q.nowTime.Year()})
 }
 func (q *request) event() {
 	var in struct{ Action, Target string }
@@ -252,10 +263,10 @@ func (q *request) event() {
 	receipt := q.r.PathValue("receipt")
 	if in.Target != "" {
 		var valid bool
-		check(q.row("SELECT EXISTS(SELECT 1 FROM exposures WHERE receipt=? AND target=?)", receipt, in.Target).Scan(&valid))
+		check(q.row("SELECT EXISTS(SELECT 1 FROM exposures WHERE receipt=$1 AND target=$2)", receipt, in.Target).Scan(&valid))
 		require(valid, "目标不匹配")
 	}
-	q.exec("UPDATE hits SET action=?,target=coalesce(nullif(?,''),target) WHERE receipt=? AND at>=? AND action=''", in.Action, in.Target, receipt, q.unix()-3600)
+	q.exec("UPDATE hits SET action=$1,target=coalesce(nullif($2,''),target) WHERE receipt=$3 AND at>=$4 AND action=''", in.Action, in.Target, receipt, q.unix()-3600)
 	q.send(object{})
 }
 
@@ -266,9 +277,16 @@ var landing = template.Must(template.New("landing.html").Funcs(template.FuncMap{
 		}
 		return ""
 	},
+	"isApp": func(s string) bool { return externalURL(s) && !httpURL(s) },
 	"host": func(s string) string {
 		u, e := url.Parse(s)
 		if e == nil {
+			switch u.Scheme {
+			case "weixin":
+				return "微信"
+			case "snssdk1128", "aweme":
+				return "抖音"
+			}
 			return u.Hostname()
 		}
 		return ""

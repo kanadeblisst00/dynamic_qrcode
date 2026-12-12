@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -16,14 +17,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/skip2/go-qrcode"
 	"golang.org/x/crypto/bcrypt"
-	_ "modernc.org/sqlite"
 	_ "time/tzdata"
 )
 
@@ -36,6 +38,7 @@ type app struct {
 	now      func() time.Time
 	mail     func(string, string, string) error
 	wx       wechat
+	mini     miniAccess
 	mu       sync.Mutex
 	attempts map[string]int
 	resetAt  int64
@@ -54,6 +57,18 @@ func require(ok bool, msg string) {
 }
 func check(err error) {
 	if err != nil {
+		var dbErr *pgconn.PgError
+		if errors.As(err, &dbErr) {
+			switch dbErr.Code {
+			case "23505":
+				fail(409, "记录已存在，请检查名称、邮箱或卡密")
+			case "23503", "40001", "40P01":
+				fail(409, "关联数据已变动，请刷新后重试")
+			case "22021", "22P02", "22003", "23514":
+				fail(400, "提交的数据格式或取值无效")
+			}
+			log.Printf("PostgreSQL SQLSTATE=%s", dbErr.Code)
+		}
 		panic(err)
 	}
 }
@@ -97,39 +112,58 @@ func env(k, fallback string) string {
 	return fallback
 }
 
-func openApp(path, base string) (*app, error) {
+func openApp(databaseURL, base string) (*app, error) {
 	base = strings.TrimRight(base, "/")
 	if !origin(base) {
 		return nil, errors.New("PUBLIC_URL 需要完整的 http(s) 地址，不含路径")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
+	if !strings.HasPrefix(databaseURL, "postgres://") && !strings.HasPrefix(databaseURL, "postgresql://") {
+		return nil, errors.New("请设置 PostgreSQL 连接地址 DATABASE_URL")
 	}
-	abs, err := filepath.Abs(path)
+	cfg, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("DATABASE_URL 格式错误")
 	}
-	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return nil, err
-	}
-	// A single SQLite writer serializes allocation, counters and stock claims.
-	db.SetMaxOpenConns(1)
-	schema, err := files.ReadFile("schema.sql")
-	if err == nil {
-		_, err = db.Exec(string(schema))
-	}
-	if err != nil {
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := initialize(ctx, db); err != nil {
 		db.Close()
-		return nil, err
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			return nil, fmt.Errorf("PostgreSQL 初始化失败 (SQLSTATE %s)", pgErr.Code)
+		}
+		return nil, errors.New("PostgreSQL 连接失败，请检查数据库地址、认证和网络")
 	}
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	return &app{db: db, base: base, now: func() time.Time { return time.Now().In(loc) }, mail: sendMail}, nil
 }
+
+// Serialize first-time schema creation across instances without locking normal requests.
+func initialize(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(current_schema()),hashtext('ylb.schema'))"); err != nil {
+		return err
+	}
+	schema, err := files.ReadFile("schema.sql")
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, string(schema)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 func main() {
 	addr := env("ADDR", "127.0.0.1:8080")
-	a, err := openApp(env("DB_PATH", "data/ylb.db"), env("PUBLIC_URL", "http://"+addr))
+	a, err := openApp(os.Getenv("DATABASE_URL"), env("PUBLIC_URL", "http://"+addr))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -154,13 +188,15 @@ type request struct {
 
 func (q *request) unix() int64 { return q.nowTime.Unix() }
 func (q *request) exec(stmt string, args ...any) sql.Result {
-	res, e := q.tx.Exec(stmt, args...)
+	res, e := q.tx.ExecContext(q.r.Context(), stmt, args...)
 	check(e)
 	return res
 }
-func (q *request) row(stmt string, args ...any) *sql.Row { return q.tx.QueryRow(stmt, args...) }
+func (q *request) row(stmt string, args ...any) *sql.Row {
+	return q.tx.QueryRowContext(q.r.Context(), stmt, args...)
+}
 func (q *request) rows(stmt string, args ...any) *sql.Rows {
-	rs, e := q.tx.Query(stmt, args...)
+	rs, e := q.tx.QueryContext(q.r.Context(), stmt, args...)
 	check(e)
 	return rs
 }
@@ -176,7 +212,16 @@ func (q *request) begin() {
 	q.tx, e = q.db.BeginTx(q.r.Context(), nil)
 	check(e)
 	var raw string
-	check(q.row("SELECT data FROM settings WHERE id=1").Scan(&raw))
+	stmt := "SELECT data FROM settings WHERE id=1"
+	// Configuration changes and the first administrator are serialized. Project
+	// edits retain their domain authorization until the transaction finishes.
+	switch {
+	case strings.HasPrefix(q.r.URL.Path, "/api/manage/") || q.r.URL.Path == "/api/auth/setup":
+		stmt += " FOR UPDATE"
+	case q.r.Method != "GET" && (strings.HasPrefix(q.r.URL.Path, "/api/projects") || q.r.URL.Path == "/api/batch"):
+		stmt += " FOR SHARE"
+	}
+	check(q.row(stmt).Scan(&raw))
 	check(json.Unmarshal([]byte(raw), &q.settings))
 }
 func (q *request) commit() { check(q.tx.Commit()); q.tx = nil }
@@ -189,6 +234,9 @@ func (q *request) send(data any) { q.commit(); reply(q.w, data) }
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /web/", http.FileServerFS(files))
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, files, "web/mark.svg")
+	})
 	for _, path := range []string{"/{$}", "/console/", "/install/"} {
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
 			b, _ := files.ReadFile("web/index.html")
@@ -212,7 +260,7 @@ func (a *app) routes() http.Handler {
 				max = 32 << 20
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, max)
-			// Finish reading bounded inputs before taking the SQLite connection.
+			// Finish reading bounded inputs before opening the database transaction.
 			if r.Method != "GET" && r.Body != nil {
 				b, err := io.ReadAll(r.Body)
 				if err != nil {
@@ -247,6 +295,7 @@ func (a *app) routes() http.Handler {
 	handle("GET /s/{$}", (*request).visit)
 	handle("POST /event/{receipt}", (*request).event)
 	handle("POST /claim/{slug}", (*request).claim)
+	handle("POST /api/external/scheme", (*request).miniScheme)
 	handle("POST /api/mini/{slug}", (*request).miniClaim)
 	handle("GET /api/wx/{slug}", (*request).signature)
 	protected := http.NewCrossOriginProtection().Handler(mux)
@@ -258,6 +307,9 @@ func (a *app) routes() http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; script-src 'self' https://res.wx.qq.com; frame-src https: http:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		defer func() {
 			if x := recover(); x != nil {
+				if err, ok := x.(error); ok && r.Context().Err() != nil && errors.Is(err, context.Canceled) {
+					return
+				}
 				p, ok := x.(problem)
 				if !ok {
 					log.Printf("request failure %s: %T", r.Pattern, x)

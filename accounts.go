@@ -51,12 +51,12 @@ func (q *request) setCookie(name, value string, ttl int) {
 }
 func (q *request) token(kind string, owner int, seconds int64) string {
 	t := token(32)
-	q.exec("DELETE FROM tokens WHERE expires>0 AND expires<=?", q.unix())
-	q.exec("INSERT INTO tokens(hash,owner,kind,expires) VALUES(?,?,?,?)", digest(t), owner, kind, q.unix()+seconds)
+	q.exec("DELETE FROM tokens WHERE expires>0 AND expires<=$1", q.unix())
+	q.exec("INSERT INTO tokens(hash,owner,kind,expires) VALUES($1,$2,$3,$4)", digest(t), owner, kind, q.unix()+seconds)
 	return t
 }
 func (q *request) session(id int) {
-	q.exec("DELETE FROM tokens WHERE hash=? AND kind='session'", digest(q.cookie("ylb")))
+	q.exec("DELETE FROM tokens WHERE hash=$1 AND kind='session'", digest(q.cookie("ylb")))
 	q.setCookie("ylb", q.token("session", id, 86400*7), 86400*7)
 }
 
@@ -79,12 +79,17 @@ func (q *request) identify() bool {
 		return false
 	}
 	hash := digest(t)
-	ok := q.user.read(q.row(selectUsers+`JOIN tokens t ON t.owner=u.id WHERE t.kind=? AND t.hash=? AND (t.expires=0 OR t.expires>?) AND (t.ip='' OR t.ip=?) AND u.disabled=0 AND (u.expires=0 OR u.expires>?)`, kind, hash, q.unix(), ipOf(q.r), q.unix()))
+	stmt := selectUsers + `JOIN tokens t ON t.owner=u.id WHERE t.kind=$1 AND t.hash=$2 AND (t.expires=0 OR t.expires>$3) AND (t.ip='' OR t.ip=$4) AND NOT u.disabled AND (u.expires=0 OR u.expires>$5)`
+	// Serialize quota checks and changes to related projects/assets per owner.
+	if q.r.Method != http.MethodGet {
+		stmt += " FOR NO KEY UPDATE OF u"
+	}
+	ok := q.user.read(q.row(stmt, kind, hash, q.unix(), ipOf(q.r), q.unix()))
 	if ok && q.apiKey {
 		if !q.user.can("api") {
 			return false
 		}
-		res := q.exec("UPDATE tokens SET used=used+1 WHERE hash=? AND (quota=0 OR used<quota)", hash)
+		res := q.exec("UPDATE tokens SET used=used+1 WHERE hash=$1 AND (quota=0 OR used<quota)", hash)
 		if n, _ := res.RowsAffected(); n != 1 {
 			fail(429, "API 额度已用尽")
 		}
@@ -116,6 +121,7 @@ func (q *request) state() {
 	data := object{"Ready": initialized, "BuyURL": q.settings.BuyURL, "Base": q.base, "SetupToken": os.Getenv("SETUP_TOKEN") != "", "SMTP": os.Getenv("SMTP_ADDR") != "", "WeChat": wxEnabled()}
 	if q.identify() && !q.apiKey {
 		data["User"] = q.user
+		data["CanGenerateScheme"] = q.user.Admin && os.Getenv("MINI_APP_ID") != "" && os.Getenv("MINI_SECRET") != ""
 		settings := q.settings
 		if !q.user.Admin {
 			settings.TeamDomains = nil
@@ -128,7 +134,7 @@ func (q *request) state() {
 		}
 		data["Settings"] = settings
 		keys := []Key{}
-		rs := q.rows("SELECT substr(hash,1,16),name,ip,expires,quota,used FROM tokens WHERE owner=? AND kind='api'", q.user.ID)
+		rs := q.rows("SELECT substr(hash,1,16),name,ip,expires,quota,used FROM tokens WHERE owner=$1 AND kind='api'", q.user.ID)
 		for rs.Next() {
 			var k Key
 			check(rs.Scan(&k.ID, &k.Name, &k.IP, &k.Expires, &k.Quota, &k.Used))
@@ -156,12 +162,11 @@ func (q *request) newUser(name, email, pass string, admin bool, team int, expire
 	require(username.MatchString(name), "账号应为 2 至 32 个文字、数字、点、下划线或短横线")
 	validateEmail(email)
 	var used bool
-	check(q.row("SELECT EXISTS(SELECT 1 FROM users WHERE name=? OR email=?)", name, email).Scan(&used))
+	check(q.row("SELECT EXISTS(SELECT 1 FROM users WHERE lower(name)=lower($1) OR lower(email)=lower($2))", name, email).Scan(&used))
 	require(!used, "账号或邮箱已被使用")
-	res := q.exec("INSERT INTO users(name,email,hash,admin,team,expires) VALUES(?,?,?,?,?,?)", name, email, password(pass), admin, team, expires)
-	id, e := res.LastInsertId()
-	check(e)
-	return int(id)
+	var id int
+	check(q.row("INSERT INTO users(name,email,hash,admin,team,expires) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", name, email, password(pass), admin, team, expires).Scan(&id))
+	return id
 }
 func validateEmail(email string) {
 	m, e := mail.ParseAddress(email)
@@ -190,19 +195,19 @@ func (q *request) auth() {
 		id = q.newUser(in.Name, in.Email, in.Password, true, 1, 0)
 	case "register":
 		q.throttle("register", 15)
-		res := q.exec("DELETE FROM tokens WHERE kind='invite' AND hash=? AND expires>?", digest(in.Token), q.unix())
+		res := q.exec("DELETE FROM tokens WHERE kind='invite' AND hash=$1 AND expires>$2", digest(in.Token), q.unix())
 		n, _ := res.RowsAffected()
 		require(n == 1, "邀请码无效或已过期")
 		id = q.newUser(in.Name, in.Email, in.Password, false, 1, 0)
 	case "login":
 		q.throttle("login", 30)
 		var hash string
-		ok := found(q.row("SELECT id,hash FROM users WHERE name=? AND disabled=0 AND (expires=0 OR expires>?)", in.Name, q.unix()).Scan(&id, &hash))
+		ok := found(q.row("SELECT id,hash FROM users WHERE lower(name)=lower($1) AND NOT disabled AND (expires=0 OR expires>$2) FOR SHARE", in.Name, q.unix()).Scan(&id, &hash))
 		if !ok || bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil {
 			fail(401, "账号或密码错误，或账号不可用")
 		}
 	case "logout":
-		q.exec("DELETE FROM tokens WHERE kind='session' AND hash=?", digest(q.cookie("ylb")))
+		q.exec("DELETE FROM tokens WHERE kind='session' AND hash=$1", digest(q.cookie("ylb")))
 		q.setCookie("ylb", "", -1)
 		q.send(object{})
 		return
@@ -212,12 +217,12 @@ func (q *request) auth() {
 			fail(503, "邮件服务尚未配置，请联系管理员")
 		}
 		var registeredEmail string
-		if found(q.row("SELECT id,email FROM users WHERE email=? AND disabled=0", in.Email).Scan(&id, &registeredEmail)) {
-			q.exec("DELETE FROM tokens WHERE owner=? AND kind='reset'", id)
+		if found(q.row("SELECT id,email FROM users WHERE lower(email)=lower($1) AND NOT disabled FOR UPDATE", in.Email).Scan(&id, &registeredEmail)) {
+			q.exec("DELETE FROM tokens WHERE owner=$1 AND kind='reset'", id)
 			t := q.token("reset", id, 900)
 			q.commit()
 			if e := q.mail(registeredEmail, "引流宝 · 重设密码", "请在 15 分钟内打开下面的链接重设密码。\r\n"+q.base+"/#reset/"+t); e != nil {
-				_, _ = q.db.Exec("DELETE FROM tokens WHERE hash=?", digest(t))
+				_, _ = q.db.Exec("DELETE FROM tokens WHERE hash=$1", digest(t))
 				fail(502, "邮件服务器未确认接收，请联系管理员检查 SMTP")
 			}
 		} else {
@@ -228,16 +233,16 @@ func (q *request) auth() {
 	case "reset", "password":
 		if op == "reset" {
 			q.throttle("reset", 12)
-			require(found(q.row("SELECT owner FROM tokens WHERE hash=? AND kind='reset' AND expires>?", digest(in.Token), q.unix()).Scan(&id)), "重置链接无效或已过期")
+			require(found(q.row("DELETE FROM tokens WHERE hash=$1 AND kind='reset' AND expires>$2 RETURNING owner", digest(in.Token), q.unix()).Scan(&id)), "重置链接无效或已过期")
 		} else {
 			q.login(false)
 			id = q.user.ID
 			var hash string
-			check(q.row("SELECT hash FROM users WHERE id=?", id).Scan(&hash))
+			check(q.row("SELECT hash FROM users WHERE id=$1", id).Scan(&hash))
 			require(bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Current)) == nil, "原密码错误")
 		}
-		q.exec("UPDATE users SET hash=? WHERE id=?", password(in.Password), id)
-		q.exec("DELETE FROM tokens WHERE owner=?", id)
+		q.exec("UPDATE users SET hash=$1 WHERE id=$2", password(in.Password), id)
+		q.exec("DELETE FROM tokens WHERE owner=$1", id)
 	default:
 		fail(404, "操作不存在")
 	}
@@ -250,13 +255,13 @@ func (q *request) keys() {
 	var k Key
 	decode(q.r, &k)
 	if k.ID != "" {
-		q.exec("DELETE FROM tokens WHERE owner=? AND kind='api' AND substr(hash,1,16)=?", q.user.ID, k.ID)
+		q.exec("DELETE FROM tokens WHERE owner=$1 AND kind='api' AND substr(hash,1,16)=$2", q.user.ID, k.ID)
 		q.send(object{})
 		return
 	}
 	require(k.Name != "" && len(k.Name) <= 100 && k.Quota >= 0 && (k.Expires == 0 || k.Expires > q.unix()) && (k.IP == "" || net.ParseIP(k.IP) != nil), "请检查名称、额度、到期时间和 IP 地址")
 	t := token(32)
-	q.exec("INSERT INTO tokens(hash,kind,owner,name,quota,expires,ip) VALUES(?,'api',?,?,?,?,?)", digest(t), q.user.ID, k.Name, k.Quota, k.Expires, k.IP)
+	q.exec("INSERT INTO tokens(hash,kind,owner,name,quota,expires,ip) VALUES($1,'api',$2,$3,$4,$5,$6)", digest(t), q.user.ID, k.Name, k.Quota, k.Expires, k.IP)
 	q.send(object{"Token": t})
 }
 func (q *request) adminData() {
@@ -305,49 +310,46 @@ func (q *request) manage() {
 		for _, old := range q.settings.Domains {
 			if !slices.Contains(s.Domains, old) {
 				var used bool
-				check(q.row("SELECT EXISTS(SELECT 1 FROM projects WHERE ?1 IN(json_extract(data,'$.Domain'), json_extract(data,'$.Entry'), json_extract(data,'$.Landing')) OR ?1 IN(SELECT value FROM json_each(projects.data,'$.Pool')))", old).Scan(&used))
+				check(q.row("SELECT EXISTS(SELECT 1 FROM projects WHERE $1::text IN(data->>'Domain',data->>'Entry',data->>'Landing') OR jsonb_exists(data->'Pool',$1::text))", old).Scan(&used))
 				require(!used, "域名仍被项目使用，请先更换项目域名")
 			}
 		}
 		for _, d := range s.Domains {
 			require(origin(d) && len(d) < 512, "域名请填写含协议且不带路径的地址")
 		}
-		q.exec("UPDATE settings SET data=? WHERE id=1", encode(s))
+		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(s))
 	case "user":
 		var n int
-		check(q.row("SELECT count(*) FROM teams WHERE id=?", u.Team).Scan(&n))
+		check(q.row("SELECT count(*) FROM teams WHERE id=$1", u.Team).Scan(&n))
 		require(n == 1, "用户组不存在")
 		if u.ID == 0 {
 			q.newUser(u.Name, u.Email, in.Password, false, u.Team, u.Expires)
 		} else {
 			require(u.ID != q.user.ID, "不能在此修改自己的账号")
 			validateEmail(u.Email)
-			check(q.row("SELECT count(*) FROM users WHERE email=? AND id<>?", u.Email, u.ID).Scan(&n))
+			check(q.row("SELECT count(*) FROM users WHERE lower(email)=lower($1) AND id<>$2", u.Email, u.ID).Scan(&n))
 			require(n == 0, "邮箱已被占用")
-			q.exec("UPDATE users SET disabled=?,team=?,expires=?,email=? WHERE id=? AND admin=0", u.Disabled, u.Team, u.Expires, u.Email, u.ID)
+			q.exec("UPDATE users SET disabled=$1,team=$2,expires=$3,email=$4 WHERE id=$5 AND NOT admin", u.Disabled, u.Team, u.Expires, u.Email, u.ID)
 			if in.Password != "" {
-				q.exec("UPDATE users SET hash=? WHERE id=? AND admin=0", password(in.Password), u.ID)
+				q.exec("UPDATE users SET hash=$1 WHERE id=$2 AND NOT admin", password(in.Password), u.ID)
 			}
-			q.exec("DELETE FROM tokens WHERE owner=?", u.ID)
+			q.exec("DELETE FROM tokens WHERE owner=$1", u.ID)
 		}
 	case "delete-user":
 		require(u.ID != q.user.ID, "不能删除自己的账号")
-		q.exec("DELETE FROM users WHERE id=? AND admin=0", u.ID)
+		q.exec("DELETE FROM users WHERE id=$1 AND NOT admin", u.ID)
 	case "team":
 		for _, k := range strings.Split(t.Modules, ",") {
 			require(k == "" || slices.Contains(kinds, k) || k == "api" || k == "assets", "无效的模块权限")
 		}
 		require(t.Quota >= 0 && strings.TrimSpace(t.Name) != "", "请检查名称及额度")
 		var n int
-		check(q.row("SELECT count(*) FROM teams WHERE name=? AND id<>?", t.Name, t.ID).Scan(&n))
+		check(q.row("SELECT count(*) FROM teams WHERE name=$1 AND id<>$2", t.Name, t.ID).Scan(&n))
 		require(n == 0, "用户组重名")
 		if t.ID == 0 {
-			res := q.exec("INSERT INTO teams(name,modules,quota) VALUES(?,?,?)", t.Name, t.Modules, t.Quota)
-			id, err := res.LastInsertId()
-			check(err)
-			t.ID = int(id)
+			check(q.row("INSERT INTO teams(name,modules,quota) VALUES($1,$2,$3) RETURNING id", t.Name, t.Modules, t.Quota).Scan(&t.ID))
 		} else {
-			q.exec("UPDATE teams SET name=?,modules=?,quota=? WHERE id=?", t.Name, t.Modules, t.Quota, t.ID)
+			q.exec("UPDATE teams SET name=$1,modules=$2,quota=$3 WHERE id=$4", t.Name, t.Modules, t.Quota, t.ID)
 		}
 		for _, d := range t.Domains {
 			require(slices.Contains(q.settings.Domains, d), "无效的授权域名")
@@ -360,14 +362,14 @@ func (q *request) manage() {
 		} else {
 			q.settings.TeamDomains[t.ID] = t.Domains
 		}
-		q.exec("UPDATE settings SET data=? WHERE id=1", encode(q.settings))
+		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(q.settings))
 	case "delete-team":
 		var n int
-		check(q.row("SELECT count(*) FROM users WHERE team=?", t.ID).Scan(&n))
+		check(q.row("SELECT count(*) FROM users WHERE team=$1", t.ID).Scan(&n))
 		require(t.ID != 1 && n == 0, "默认组或有成员的组不能删除")
-		q.exec("DELETE FROM teams WHERE id=?", t.ID)
+		q.exec("DELETE FROM teams WHERE id=$1", t.ID)
 		delete(q.settings.TeamDomains, t.ID)
-		q.exec("UPDATE settings SET data=? WHERE id=1", encode(q.settings))
+		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(q.settings))
 	default:
 		fail(404, "操作不存在")
 	}

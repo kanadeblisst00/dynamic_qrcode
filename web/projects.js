@@ -31,7 +31,7 @@ export const descriptions = {
   share: '设置封面与分享内容',
   shop: '展示商品、优惠价与淘口令',
   external: '微信、抖音链接与小程序码',
-  frame: '在独立页面内嵌入网站',
+  frame: '内嵌网站，或引导访客打开原站',
   collection: '组合图片、文案与跳转链接',
   codes: '导入卡密，管理领取记录',
 }
@@ -62,14 +62,21 @@ const devices = {
 const number = (k, label, v = 0) => field(k, label, v, 'number', 'min="0" required')
 const image = (k, label, v) =>
   `<div class="asset-input">${field(k, label, v, 'text', 'placeholder="粘贴图片链接或选择素材"')}<button type="button" class="pick">选图</button></div>`
-function targetHTML(k, t) {
+function targetHTML(k, t, canGenerateScheme) {
   const scan = ['group', 'service'].includes(k),
     shop = k === 'shop'
-  return `<fieldset data-id="${esc(t.ID)}"><div class="spread"><b>目标 <span class="number"></span></b><button type="button" class="link danger remove">移除</button></div>
+  return `<fieldset data-id="${esc(t.ID)}"><div class="spread"><b>目标 <span class="number"></span></b><div class="actions">
+ <button type="button" class="link up">上移</button><button type="button" class="link down">下移</button>
+ <button type="button" class="link danger remove">移除</button></div></div>
  ${shop ? '<button type="button" class="link parse">从推广文案提取</button>' : ''}
  ${field('Label', k === 'service' ? '客服微信号' : shop ? '商品名称' : '目标名称', t.Label)}
  ${!['short', 'channel', 'frame'].includes(k) ? image('Image', scan ? '二维码图片' : k === 'external' ? '微信 / 抖音小程序码' : '展示图片', t.Image) : ''}
  ${field('URL', scan ? '或填写链接，自动生成二维码' : k === 'external' ? '目标链接或应用 Scheme' : '目标网址', t.URL, 'text', 'placeholder="https://"')}
+ ${k === 'external' && canGenerateScheme ? `<details class="scheme"><summary>生成微信小程序链接</summary>
+ <label>已发布的页面路径<input class="mini-path" placeholder="pages/home/index"></label>
+ <label>页面参数（选填）<input class="mini-query" placeholder="id=123&from=card"></label>
+ <button type="button" class="soft generate">生成并填入目标链接</button></details>` : ''}
+ ${k === 'collection' ? area('Body', '图文正文', t.Body, '可写多行说明，留空则只显示图片或链接') : ''}
  ${shop ? `<div class="grid">${field('Original', '原价', t.Original)}${field('Price', '优惠价', t.Price)}</div>` : ''}
  ${shop || k === 'collection' ? area('Copy', shop ? '淘口令' : '复制内容', t.Copy) : ''}
  <div class="grid">${number('TargetLimit', '阈值 · 0 不限', t.Limit)}${select('Device', '设备分流规则', devices, t.Device)}</div>
@@ -97,6 +104,7 @@ export function edit(c, k, p = {}) {
  ${field('Slug', '短码', p.Slug, 'text', p.Slug ? 'readonly' : 'placeholder="留空自动生成"')}</div>
  ${area('Note', '页面说明', p.Note, '展示给访客的文字')}
  ${['share', 'external', 'shop', 'collection', 'codes', 'group'].includes(k) ? image('Cover', '封面图片', p.Cover) : ''}
+ ${k === 'frame' ? select('FrameMode', '打开方式', { embed: '嵌入网页 · 同时提供原站入口', guide: '引导访问 · 展示说明和原站链接' }, p.FrameMode) : ''}
  ${k === 'service' ? field('Hours', '在线时间（北京时间）', p.Hours, 'text', 'placeholder="09:00-18:00"') : ''}
  ${k === 'group' ? select('Merge', '并流到其他群活码', groups, p.Merge) : ''}
  ${
@@ -136,6 +144,7 @@ export function edit(c, k, p = {}) {
         'Cover',
         'Merge',
         'Hours',
+        'FrameMode',
         'Domain',
         'Entry',
         'Landing',
@@ -165,9 +174,16 @@ export function edit(c, k, p = {}) {
     },
     p.Slug ? '保存修改' : '创建项目',
   )
-  const renumber = () => $$('.number', d).forEach((e, i) => (e.textContent = i + 1))
+  const renumber = () => {
+    const targets = $$('fieldset', d)
+    targets.forEach((f, i) => {
+      $('.number', f).textContent = i + 1
+      $('.up', f).disabled = i === 0
+      $('.down', f).disabled = i === targets.length - 1
+    })
+  }
   const add = (t) => {
-    $('#targets', d).insertAdjacentHTML('beforeend', targetHTML(k, t))
+    $('#targets', d).insertAdjacentHTML('beforeend', targetHTML(k, t, c.state.CanGenerateScheme))
     renumber()
   }
   if (!codes) {
@@ -177,10 +193,36 @@ export function edit(c, k, p = {}) {
       $('fieldset:last-child', d).scrollIntoView({ block: 'center' })
     }
   }
-  $('.dialog-body', d).onclick = (e) => {
+  $('.dialog-body', d).onclick = async (e) => {
     const el = e.target.closest('button')
     if (!el) return
     const f = el.closest('fieldset')
+    if (el.matches('.up, .down')) {
+      if (el.matches('.up')) f.previousElementSibling?.before(f)
+      else f.nextElementSibling?.after(f)
+      renumber()
+      f.scrollIntoView({ block: 'nearest' })
+    }
+    if (el.matches('.generate')) {
+      const target = $('[name=URL]', f)
+      if (target.value && !confirm('用生成的小程序链接替换现有地址？')) return
+      el.disabled = true
+      try {
+        const result = await post('external/scheme', {
+          Path: $('.mini-path', f).value.trim(),
+          Query: $('.mini-query', f).value.trim(),
+        })
+        if (f.isConnected) {
+          target.value = result.URL
+          $('.scheme', f).open = false
+          toast('已填入小程序链接，请保存项目')
+        }
+      } catch (error) {
+        toast(error.message)
+      } finally {
+        el.disabled = false
+      }
+    }
     if (el.matches('.remove')) {
       f.remove()
       renumber()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -25,11 +26,42 @@ const pass = "test-only-secret"
 
 type fixture struct {
 	*app
-	t          *testing.T
-	handler    http.Handler
-	dbPath     string
-	auth       *http.Cookie
-	key, agent string
+	t           *testing.T
+	handler     http.Handler
+	databaseURL string
+	auth        *http.Cookie
+	key, agent  string
+}
+
+// Each test owns an empty PostgreSQL schema, even when test processes overlap.
+func testDatabase(t *testing.T) string {
+	t.Helper()
+	raw := os.Getenv("TEST_DATABASE_URL")
+	if raw == "" {
+		t.Skip("set TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		t.Fatal("TEST_DATABASE_URL must be a PostgreSQL URL")
+	}
+	db, err := sql.Open("pgx", raw)
+	if err != nil {
+		t.Fatal("invalid PostgreSQL test configuration")
+	}
+	t.Cleanup(func() { db.Close() })
+	schema := "ylb_test_" + token(10)
+	if _, err = db.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatalf("create test schema failed (%T), check connection and permissions", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
+			t.Errorf("drop test schema %s: %T", schema, err)
+		}
+	})
+	params := u.Query()
+	params.Set("search_path", schema)
+	u.RawQuery = params.Encode()
+	return u.String()
 }
 
 func setup(t *testing.T) *fixture {
@@ -37,13 +69,13 @@ func setup(t *testing.T) *fixture {
 	for _, k := range []string{"SETUP_TOKEN", "NOTIFY_EMAIL", "NOTIFY_WEBHOOK", "SMTP_ADDR", "WX_APP_ID", "WX_SECRET", "MINI_APP_ID", "MINI_SECRET", "TRUSTED_PROXY"} {
 		t.Setenv(k, "")
 	}
-	path := filepath.Join(t.TempDir(), "test.sqlite")
+	path := testDatabase(t)
 	a, e := openApp(path, testBase)
 	if e != nil {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { a.db.Close() })
-	f := &fixture{app: a, t: t, handler: a.routes(), dbPath: path}
+	f := &fixture{app: a, t: t, handler: a.routes(), databaseURL: path}
 	res := f.call("POST", "/api/auth/setup", object{"Name": "admin", "Email": "admin@example.org", "Password": pass}, 200)
 	f.auth = res.Result().Cookies()[0]
 	return f
@@ -150,6 +182,17 @@ func TestAPICreateEditListAndQuota(t *testing.T) {
 	f.call("POST", "/api/keys", Key{ID: digest(api.key)[:16]}, 200)
 	api.call("GET", "/api/projects", nil, 401)
 }
+func (f *fixture) peer() *fixture {
+	f.t.Helper()
+	a, err := openApp(f.databaseURL, testBase)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { a.db.Close() })
+	other := *f
+	other.app, other.handler = a, a.routes()
+	return &other
+}
 func TestThresholdNeverOverAllocates(t *testing.T) {
 	f := setup(t)
 	p := sample("short")
@@ -158,8 +201,9 @@ func TestThresholdNeverOverAllocates(t *testing.T) {
 	p = f.create(p)
 	const requests = 32
 	results := make(chan int, requests)
-	for range requests {
-		go func() { results <- f.raw("GET", "/s/"+p.Slug, nil, "").Code }()
+	servers := []*fixture{f, f.peer()}
+	for i := range requests {
+		go func() { results <- servers[i%2].raw("GET", "/s/"+p.Slug, nil, "").Code }()
 	}
 	ok := 0
 	for range requests {
@@ -342,11 +386,12 @@ func TestStockConcurrencyAndReusedName(t *testing.T) {
 	}
 	claim := "/claim/" + p.Slug
 	var wg sync.WaitGroup
-	for range 12 {
+	servers := []*fixture{m, m.peer()}
+	for i := range 12 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w := m.raw("POST", claim, nil, "")
+			w := servers[i%2].raw("POST", claim, nil, "")
 			if w.Code != 200 || !strings.Contains(w.Body.String(), "first") {
 				t.Errorf("duplicate allocation %d", w.Code)
 			}
@@ -459,6 +504,12 @@ func TestWeChatSignatureAndMiniProgram(t *testing.T) {
 		t.Fatal("ticket not cached")
 	}
 	f.call("GET", "/api/wx/"+p.Slug+"?url="+url.QueryEscape("https://other.example/s/"+p.Slug), nil, 400)
+	external := f.create(sample("external"))
+	signPath := "/api/wx/" + external.Slug + "?url=" + url.QueryEscape(external.URL)
+	f.call("GET", signPath, nil, 200)
+	external.Expires = f.now().Unix() - 60
+	f.edit(external)
+	f.call("GET", signPath, nil, 410)
 	codes := f.create(Project{Kind: "codes", Title: "mini"})
 	f.call("POST", "/api/projects/"+codes.Slug+"/import", object{"CSV": "one\ntwo"}, 200)
 	f.auth = nil
@@ -479,7 +530,7 @@ func TestPersistenceAndExpiry(t *testing.T) {
 	if e := f.db.Close(); e != nil {
 		t.Fatal(e)
 	}
-	a, e := openApp(f.dbPath, testBase)
+	a, e := openApp(f.databaseURL, testBase)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -612,4 +663,155 @@ func TestNotificationAdapters(t *testing.T) {
 			t.Fatalf("missing %s notification", format)
 		}
 	}
+}
+
+func TestSiteIconWithoutDatabase(t *testing.T) {
+	w := httptest.NewRecorder()
+	(&app{}).routes().ServeHTTP(w, httptest.NewRequest("GET", testBase+"/favicon.ico", nil))
+	if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatal("favicon should use the embedded asset")
+	}
+}
+
+func TestRequiresPostgreSQL(t *testing.T) {
+	for _, address := range []string{"", "local.db", "http://example.invalid", "postgres://secret-value@%zz"} {
+		a, err := openApp(address, testBase)
+		if err == nil || a != nil || strings.Contains(err.Error(), "secret-value") {
+			t.Fatal("invalid connection URL accepted or echoed")
+		}
+	}
+}
+
+func TestMultiInstanceSetupAndQuotas(t *testing.T) {
+	t.Setenv("SETUP_TOKEN", "")
+	t.Setenv("TRUSTED_PROXY", "")
+	dsn := testDatabase(t)
+	type initResult struct {
+		a   *app
+		err error
+	}
+	started := make(chan initResult, 2)
+	for range 2 {
+		go func() { a, err := openApp(dsn, testBase); started <- initResult{a, err} }()
+	}
+	servers := make([]*fixture, 2)
+	for i := range servers {
+		got := <-started
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		t.Cleanup(func() { got.a.db.Close() })
+		servers[i] = &fixture{app: got.a, handler: got.a.routes(), t: t, databaseURL: dsn}
+	}
+	// Submit the same command from two independent connection pools.
+	race := func(path string, data any, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		out := make(chan *httptest.ResponseRecorder, 2)
+		for _, s := range servers {
+			go func() { out <- s.raw("POST", path, strings.NewReader(encode(data)), "application/json") }()
+		}
+		a, b := <-out, <-out
+		if b.Code == 200 {
+			a, b = b, a
+		}
+		if a.Code != 200 || b.Code != want {
+			t.Fatalf("%s: got %d and %d", path, a.Code, b.Code)
+		}
+		return a
+	}
+	res := race("/api/auth/setup", object{"Name": "Owner", "Email": "Owner@example.org", "Password": pass}, 400)
+	f := servers[0]
+	f.auth = res.Result().Cookies()[0]
+	login := f.call("POST", "/api/auth/login", object{"Name": "oWnEr", "Password": pass}, 200)
+	f.call("GET", "/api/projects", nil, 401)
+	f.auth = login.Result().Cookies()[0]
+	f.call("POST", "/api/manage/user", object{"User": User{Name: "owner2", Team: 1, Email: "OWNER@EXAMPLE.ORG"}, "Password": pass}, 400)
+	f.call("POST", "/api/manage/team", object{"Team": Team{ID: 1, Name: "成员", Quota: 1, Modules: "group,api,short"}}, 200)
+	m := f.member("teamuser")
+	servers[0], servers[1] = m, m.peer()
+	race("/api/projects", sample("group"), 400)
+	key := parsed[map[string]string](t, m.call("POST", "/api/keys", Key{Name: "single", Quota: 1}, 200))["Token"]
+	for _, s := range servers {
+		s.key = key
+		s.auth = nil
+	}
+	race("/api/projects", sample("short"), 429)
+}
+
+func TestBuiltinModules(t *testing.T) {
+	f := setup(t)
+	m := f.member("editor")
+	p := sample("frame")
+	p.FrameMode = "guide"
+	p = m.create(p)
+	guide := m.call("GET", "/s/"+p.Slug, nil, 200).Body.String()
+	if strings.Contains(guide, "<iframe") || !strings.Contains(guide, "复制链接") || !strings.Contains(guide, p.Targets[0].URL) {
+		t.Fatal("invalid guide page")
+	}
+	p.FrameMode = "other"
+	m.call("PUT", "/api/projects/"+p.Slug, p, 400)
+	c := m.create(Project{Kind: "collection", Title: "图文", Mode: "list", Targets: []Target{{Body: "<script>demo</script>"}, {Label: "second", Copy: "copy"}}})
+	c.Targets[0], c.Targets[1] = c.Targets[1], c.Targets[0]
+	c = m.edit(c)
+	page := f.call("GET", "/s/"+c.Slug, nil, 200).Body.String()
+	if !strings.Contains(page, "&lt;script&gt;demo") || !strings.Contains(page, "second") || strings.Index(page, "second") > strings.Index(page, "&lt;script&gt;demo") {
+		t.Fatal("body escaping or ordering")
+	}
+	x := m.create(Project{Kind: "external", Title: "外链", Targets: []Target{{URL: "weixin://dl/business/?t=abc"}}})
+	external := f.call("GET", "/s/"+x.Slug, nil, 200).Body.String()
+	if !strings.Contains(external, "weixin://dl/business/") || !strings.Contains(external, "<small>微信</small>") {
+		t.Fatal("missing external link")
+	}
+	f.call("POST", "/api/manage/team", object{"Team": Team{ID: 1, Name: "成员", Modules: "short"}}, 200)
+	for _, p := range []Project{p, c, x} {
+		m.call("GET", "/api/projects/"+p.Slug, nil, 403)
+		f.call("GET", "/s/"+p.Slug, nil, 410)
+	}
+}
+
+func TestBuiltinScheme(t *testing.T) {
+	f := setup(t)
+	input := object{"Path": "pages/home/index", "Query": "from=card&n=2"}
+	const endpoint = "/api/external/scheme"
+	f.member("reader").call("POST", endpoint, input, 403)
+	f.call("POST", endpoint, input, 503)
+	f.call("POST", endpoint, object{"Path": "https://example.org"}, 400)
+	t.Setenv("MINI_APP_ID", "mini")
+	t.Setenv("MINI_SECRET", "test-only")
+	old := client
+	t.Cleanup(func() { client = old })
+	tokens := 0
+	link := "weixin://dl/business/?t=demo"
+	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		var data string
+		switch r.URL.Path {
+		case "/cgi-bin/token":
+			tokens++
+			if r.URL.Query().Get("appid") != "mini" {
+				t.Fatal("wrong credentials")
+			}
+			data = encode(object{"access_token": "mock", "expires_in": 7200})
+		case "/wxa/generatescheme":
+			var v struct {
+				Jump map[string]string `json:"jump_wxa"`
+			}
+			if r.URL.Query().Get("access_token") != "mock" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&v) != nil || v.Jump["path"] != input["Path"] || v.Jump["query"] != input["Query"] || v.Jump["env_version"] != "release" {
+				t.Fatal("unexpected request")
+			}
+			data = encode(object{"openlink": link})
+		default:
+			t.Fatal("unexpected endpoint")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})}
+	for range 2 {
+		if got := parsed[map[string]string](t, f.call("POST", endpoint, input, 200))["URL"]; got != link {
+			t.Fatal("scheme response")
+		}
+	}
+	if tokens != 1 {
+		t.Fatal("mini token not cached")
+	}
+	link = "https://example.org"
+	f.call("POST", endpoint, input, 502)
 }

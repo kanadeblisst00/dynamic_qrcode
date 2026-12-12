@@ -14,14 +14,14 @@ import (
 )
 
 type Target struct {
-	ID, Label, URL, Image, Copy, Price, Original, Device string
-	Disabled                                             bool
-	Limit, Hits, Actions                                 int
+	ID, Label, URL, Image, Copy, Body, Price, Original, Device string
+	Disabled                                                   bool
+	Limit, Hits, Actions                                       int
 }
 type Project struct {
 	Pool                                                                   []string
 	Slug, Kind, Title, Note, Mode, Audience, Fallback, Merge, Hours, Cover string
-	Domain, Entry, Landing                                                 string
+	Domain, Entry, Landing, FrameMode                                      string
 	Disabled, Sticky, Notify, Repeat                                       bool
 	Expires, Created, Updated                                              int64
 	Interval, Limit, Version, Hits, Today, Actions, Remaining              int
@@ -60,7 +60,7 @@ func (q *request) picture(s string) string {
 	}
 	if mediaRE.MatchString(s) {
 		var own bool
-		check(q.row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=? AND owner=?)", strings.TrimPrefix(s, "/media/"), q.user.ID).Scan(&own))
+		check(q.row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=$1 AND owner=$2)", strings.TrimPrefix(s, "/media/"), q.user.ID).Scan(&own))
 		require(own, "素材不存在或无权使用")
 	} else {
 		require(httpURL(s), "请填写完整的图片地址或从素材库选择")
@@ -93,6 +93,10 @@ func (q *request) validate(p *Project, old Project) {
 		p.Slug = token(4)
 	}
 	require(slugRE.MatchString(p.Slug) && !slices.Contains([]string{"api", "web", "media", "console", "install", "event", "claim", "qr"}, p.Slug), "短码需为 3 至 48 位字母、数字、下划线或连字符，且不能是保留名称")
+	if p.Kind == "frame" && p.FrameMode == "" {
+		p.FrameMode = "embed"
+	}
+	require(p.FrameMode == "" || p.Kind == "frame" && (p.FrameMode == "embed" || p.FrameMode == "guide"), "嵌入页面的展示方式无效")
 	if p.Mode == "" {
 		p.Mode = "sequence"
 	}
@@ -113,7 +117,7 @@ func (q *request) validate(p *Project, old Project) {
 		dst := q.owned(p.Merge)
 		require(dst.Kind == "group" && dst.Merge == "", "请选择没有并流的群活码")
 		var incoming int
-		check(q.row("SELECT count(*) FROM projects WHERE owner=? AND json_extract(data,'$.Merge')=?", q.user.ID, p.Slug).Scan(&incoming))
+		check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND data->>'Merge'=$2", q.user.ID, p.Slug).Scan(&incoming))
 		require(incoming == 0, "被并流的项目不能再次并流")
 	}
 	for _, d := range p.Pool {
@@ -135,6 +139,7 @@ func (q *request) validate(p *Project, old Project) {
 			t.ID = token(8)
 		}
 		seen[t.ID] = true
+		require(t.Body == "" || p.Kind == "collection" && len(t.Body) <= 8192, "请检查图文正文长度与项目类型")
 		require(t.Limit >= 0 && len(t.Label) <= 500 && len(t.Copy) <= 8192 && len(t.Price) <= 60 && len(t.Original) <= 60, "请检查目标内容及阈值")
 		require(slices.Contains([]string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}, t.Device), "设备类型无效")
 		require(t.URL == "" || httpURL(t.URL) || p.Kind == "external" && externalURL(t.URL), "请填写有效的目标链接")
@@ -147,7 +152,9 @@ func (q *request) validate(p *Project, old Project) {
 			}
 		case "shop":
 			require(t.Copy != "" || t.URL != "", "请填写淘口令或商品链接")
-		case "external", "collection":
+		case "collection":
+			require(t.Image != "" || t.URL != "" || strings.TrimSpace(t.Body) != "" || t.Copy != "", "请填写图文内容、复制内容或链接")
+		case "external":
 			require(t.Image != "" || t.URL != "", "请填写图片或跳转地址")
 		case "codes":
 			fail(400, "请通过库存管理导入卡密")
@@ -182,27 +189,60 @@ func (q *request) readProject(s scanner) Project {
 	return p
 }
 func (q *request) load(slug string) Project {
-	return q.readProject(q.row(projectSelect+"WHERE slug=?", slug))
+	return q.readProject(q.row(projectSelect+"WHERE slug=$1", slug))
+}
+
+// Keep target selection, limits and inventory allocation atomic across instances.
+func (q *request) lockProject(slug string) Project {
+	return q.readProject(q.row(projectSelect+"WHERE slug=$1 FOR NO KEY UPDATE", slug))
 }
 func (q *request) owned(slug string) Project {
-	p := q.readProject(q.row(projectSelect+"WHERE slug=? AND owner=?", slug, q.user.ID))
+	stmt := projectSelect + "WHERE slug=$1 AND owner=$2"
+	if q.r.Method != "GET" {
+		stmt += " FOR NO KEY UPDATE"
+	}
+	p := q.readProject(q.row(stmt, slug, q.user.ID))
 	q.allow(p.Kind)
 	return p
 }
-func (q *request) summary(p *Project) {
-	check(q.row(`SELECT count(*),count(*) FILTER(WHERE day=?),count(*) FILTER(WHERE action<>'') FROM hits WHERE slug=?`, q.nowTime.Format(time.DateOnly), p.Slug).Scan(&p.Hits, &p.Today, &p.Actions))
-	if p.Kind == "codes" {
-		check(q.row("SELECT count(*) FROM stock WHERE slug=? AND claimant IS NULL", p.Slug).Scan(&p.Remaining))
+
+// One PostgreSQL snapshot for all counters, independent of the number of projects.
+func (q *request) summaries(projects ...*Project) {
+	if len(projects) == 0 {
+		return
 	}
-	rs := q.rows("SELECT e.target,count(*),count(*) FILTER(WHERE h.action<>'' AND h.target=e.target) FROM exposures e JOIN hits h ON e.receipt=h.receipt WHERE e.slug=? GROUP BY e.target", p.Slug)
+	bySlug := make(map[string]*Project, len(projects))
+	slugs := make([]string, len(projects))
+	for i := range projects {
+		p := projects[i]
+		p.Hits, p.Today, p.Actions, p.Remaining = 0, 0, 0, 0
+		bySlug[p.Slug] = p
+		slugs[i] = p.Slug
+	}
+	rs := q.rows(`SELECT slug, '', count(*), count(*) FILTER (WHERE day=$2), count(*) FILTER (WHERE action<>''), 0
+		FROM hits WHERE slug=ANY($1::text[]) GROUP BY slug
+		UNION ALL
+		SELECT e.slug, e.target, count(*), 0, count(*) FILTER (WHERE h.action<>'' AND h.target=e.target), 0
+		FROM exposures e JOIN hits h USING(receipt) WHERE e.slug=ANY($1) GROUP BY e.slug,e.target
+		UNION ALL
+		SELECT slug, '', 0, 0, 0, count(*) FROM stock WHERE slug=ANY($1) AND claimant IS NULL GROUP BY slug`, slugs, q.nowTime.Format(time.DateOnly))
+	defer rs.Close()
 	for rs.Next() {
-		var id string
-		var hits, actions int
-		check(rs.Scan(&id, &hits, &actions))
-		for i, t := range p.Targets {
-			if t.ID == id {
-				p.Targets[i].Hits = hits
-				p.Targets[i].Actions = actions
+		var slug, target string
+		var hits, today, actions, remaining int
+		check(rs.Scan(&slug, &target, &hits, &today, &actions, &remaining))
+		p := bySlug[slug]
+		if target == "" {
+			p.Hits += hits
+			p.Today += today
+			p.Actions += actions
+			p.Remaining += remaining
+			continue
+		}
+		for i := range p.Targets {
+			if p.Targets[i].ID == target {
+				p.Targets[i].Hits, p.Targets[i].Actions = hits, actions
+				break
 			}
 		}
 	}
@@ -210,28 +250,26 @@ func (q *request) summary(p *Project) {
 }
 func (q *request) list() {
 	q.login(true)
-	rows := q.rows(projectSelect+"WHERE owner=? ORDER BY updated DESC,rowid DESC", q.user.ID)
-	projects := []Project{}
+	rows := q.rows(projectSelect+"WHERE owner=$1 ORDER BY updated DESC,seq DESC", q.user.ID)
+	projects := []*Project{}
 	for rows.Next() {
 		p := q.readProject(rows)
 		if q.user.can(p.Kind) && (!q.apiKey || p.Kind == "channel" || p.Kind == "short") {
-			projects = append(projects, p)
+			projects = append(projects, &p)
 		}
 	}
 	check(rows.Err())
-	for i := range projects {
-		q.summary(&projects[i])
-	}
+	q.summaries(projects...)
 	q.send(projects)
 }
 func (q *request) insert(p Project) Project {
 	q.validate(&p, Project{})
 	if p.Kind == "group" && !q.user.Admin && q.user.Quota > 0 {
 		var n int
-		check(q.row("SELECT count(*) FROM projects WHERE owner=? AND kind='group'", q.user.ID).Scan(&n))
+		check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND kind='group'", q.user.ID).Scan(&n))
 		require(n < q.user.Quota, "群活码创建额度已用尽")
 	}
-	r := q.exec("INSERT OR IGNORE INTO projects(slug,owner,kind,data,created,updated) VALUES(?,?,?,?,?,?)", p.Slug, q.user.ID, p.Kind, encode(p), q.unix(), q.unix())
+	r := q.exec("INSERT INTO projects(slug,owner,kind,data,created,updated) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(slug) DO NOTHING", p.Slug, q.user.ID, p.Kind, encode(p), q.unix(), q.unix())
 	if n, _ := r.RowsAffected(); n != 1 {
 		fail(409, "此短码已被使用")
 	}
@@ -254,11 +292,11 @@ func (q *request) save() {
 	} else {
 		p = q.insert(p)
 	}
-	q.summary(&p)
+	q.summaries(&p)
 	q.send(p)
 }
 func (q *request) update(p Project) {
-	q.exec("UPDATE projects SET data=?,updated=?,version=version+1 WHERE slug=? AND owner=?", encode(p), q.unix(), p.Slug, q.user.ID)
+	q.exec("UPDATE projects SET data=$1,updated=$2,version=version+1 WHERE slug=$3 AND owner=$4", encode(p), q.unix(), p.Slug, q.user.ID)
 }
 func (q *request) batch() {
 	q.login(true)
@@ -275,22 +313,22 @@ func (q *request) remove() {
 	q.login(true)
 	p := q.owned(q.r.PathValue("slug"))
 	var n int
-	check(q.row("SELECT count(*) FROM projects WHERE owner=? AND json_extract(data,'$.Merge')=?", q.user.ID, p.Slug).Scan(&n))
+	check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND data->>'Merge'=$2", q.user.ID, p.Slug).Scan(&n))
 	require(n == 0, "请先解除其他群活码对本项目的并流")
-	q.exec("DELETE FROM projects WHERE slug=?", p.Slug)
+	q.exec("DELETE FROM projects WHERE slug=$1", p.Slug)
 	q.send(object{})
 }
 func (q *request) details() {
 	q.login(true)
 	p := q.owned(q.r.PathValue("slug"))
-	q.summary(&p)
+	q.summaries(&p)
 	type Visit struct {
 		IP, Device, App, Campaign, Target string
 		Count                             int
 		Last                              int64
 	}
 	visits := []Visit{}
-	rs := q.rows(`SELECT ip,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=? GROUP BY ip,device,app,campaign,target ORDER BY max(at) DESC LIMIT 500`, p.Slug)
+	rs := q.rows(`SELECT ip,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=$1 GROUP BY ip,device,app,campaign,target ORDER BY max(at) DESC LIMIT 500`, p.Slug)
 	for rs.Next() {
 		var v Visit
 		check(rs.Scan(&v.IP, &v.Device, &v.App, &v.Campaign, &v.Target, &v.Count, &v.Last))
@@ -318,13 +356,13 @@ func (q *request) action() {
 		q.update(p)
 	case "reset":
 		if in.Target == "" {
-			q.exec("DELETE FROM hits WHERE slug=?", p.Slug)
-			q.exec("DELETE FROM sticky WHERE slug=?", p.Slug)
-			q.exec("UPDATE projects SET cursor=0 WHERE slug=?", p.Slug)
+			q.exec("DELETE FROM hits WHERE slug=$1", p.Slug)
+			q.exec("DELETE FROM sticky WHERE slug=$1", p.Slug)
+			q.exec("UPDATE projects SET cursor=0 WHERE slug=$1", p.Slug)
 		} else {
 
-			q.exec("DELETE FROM exposures WHERE slug=? AND target=?", p.Slug, in.Target)
-			q.exec("DELETE FROM sticky WHERE slug=? AND target=?", p.Slug, in.Target)
+			q.exec("DELETE FROM exposures WHERE slug=$1 AND target=$2", p.Slug, in.Target)
+			q.exec("DELETE FROM sticky WHERE slug=$1 AND target=$2", p.Slug, in.Target)
 		}
 	case "import", "discard", "edit-code", "clear-stock":
 		require(p.Kind == "codes", "仅适用于卡密")
@@ -345,8 +383,8 @@ func (q *request) stats() {
 	for i := range days {
 		days[i].Date = q.nowTime.AddDate(0, 0, i-29).Format(time.DateOnly)
 	}
-	filter := ` FROM hits h JOIN projects p ON p.slug=h.slug WHERE p.owner=? AND (? OR instr(','||?||',',','||p.kind||',')>0) `
-	rs := q.rows("SELECT day,count(*),count(DISTINCT ip),count(*) FILTER(WHERE action<>'')"+filter+"AND day>=? GROUP BY day", q.user.ID, q.user.Admin, q.user.Modules, days[0].Date)
+	filter := ` FROM hits h JOIN projects p ON p.slug=h.slug WHERE p.owner=$1 AND ($2::boolean OR p.kind=ANY(string_to_array($3::text,','))) `
+	rs := q.rows("SELECT to_char(day,'YYYY-MM-DD'),count(*),count(DISTINCT ip),count(*) FILTER(WHERE action<>'')"+filter+"AND day>=$4 GROUP BY day", q.user.ID, q.user.Admin, q.user.Modules, days[0].Date)
 	for rs.Next() {
 		var d Day
 		check(rs.Scan(&d.Date, &d.Hits, &d.Visitors, &d.Actions))
@@ -357,7 +395,7 @@ func (q *request) stats() {
 		}
 	}
 	check(rs.Err())
-	rs = q.rows("SELECT hour,count(*)"+filter+"AND day=? GROUP BY hour", q.user.ID, q.user.Admin, q.user.Modules, days[29].Date)
+	rs = q.rows("SELECT hour,count(*)"+filter+"AND day=$4 GROUP BY hour", q.user.ID, q.user.Admin, q.user.Modules, days[29].Date)
 	for rs.Next() {
 		var h, n int
 		check(rs.Scan(&h, &n))
