@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 410" fill="none">
+<defs>
+<linearGradient id="glass" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset=".52" stop-color="#edf8ff"/><stop offset="1" stop-color="#a7bbff"/></linearGradient>
+<linearGradient id="rim" x1=".1" x2=".9" y1=".7" y2=".2"><stop stop-color="#a3bbff"/><stop offset=".45" stop-color="#6173ee"/><stop offset="1" stop-color="#abf8ff"/></linearGradient>
+<linearGradient id="water"><stop stop-color="#a7baff" stop-opacity=".3"/><stop offset="1" stop-color="#43ebe1" stop-opacity=".9"/></linearGradient>
+<linearGradient id="ink" x1=".1" x2=".7" y1="0" y2="1"><stop stop-color="#132991"/><stop offset="1" stop-color="#4c69ef"/></linearGradient>
+<radialGradient id="ball" cx=".3" cy=".24" r=".79"><stop stop-color="white"/><stop offset=".43" stop-color="#9bfff7"/><stop offset="1" stop-color="#28a9bb"/></radialGradient>
+<radialGradient id="purple" cx=".3" cy=".24" r=".79"><stop stop-color="#fff"/><stop offset=".5" stop-color="#c5bdff"/><stop offset="1" stop-color="#7963f4"/></radialGradient>
+<filter id="blur" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="18"/></filter>
+<g id="eye" fill="none" stroke="url(#ink)" stroke-width="10"><rect width="48" height="48" rx="9"/><rect x="17" y="17" width="14" height="14" rx="3" fill="#344cc7" stroke="none"/></g>
+<path id="star" d="M0-13Q1-1 13 0 1 1 0 13 -1 1-13 0 -1-1 0-13" fill="white"/>
+</defs>
+<g transform="translate(308 222) rotate(-14)" stroke="#cee5ff">
+<ellipse rx="288" ry="97" opacity=".35"/><ellipse rx="255" ry="150" opacity=".34" stroke-dasharray="3 7"/>
+<ellipse rx="301" ry="116" opacity=".17"/></g>
+<ellipse cx="307" cy="337" rx="158" ry="36" fill="#172a9d" opacity=".5" filter="url(#blur)"/>
+<g transform="translate(308 209) matrix(.96 .38 -.76 .55 0 0)">
+<rect x="-119" y="-62" width="238" height="238" rx="30" fill="#5a70ff" stroke="#96acff" stroke-width="2"/>
+<rect x="-122" y="-77" width="242" height="240" rx="33" fill="url(#water)" stroke="#8bf4ff" stroke-width="2.5"/>
+<rect x="-125" y="-98" width="245" height="235" rx="32" fill="#a6c3ff" fill-opacity=".36" stroke="#bacfff" stroke-width="2"/>
+</g>
+<g transform="matrix(.94 .31 -.61 .73 269 34)">
+<rect y="13" width="238" height="238" rx="30" fill="url(#rim)" stroke="#abbdff" stroke-width="2"/>
+<rect width="238" height="238" rx="30" fill="url(#glass)" stroke="white" stroke-width="3"/>
+<g transform="translate(33 33)">
+<use href="#eye"/><use href="#eye" x="124"/><use href="#eye" y="124"/>
+<path d="M69 0v23h18V0h17v12M68 41h30v-9h10m-35 8v16M0 72h22v17h20V68h18v19h21V68h23v22h16V67h25v15h27M0 90v14h18m14 0h29m30-2v23h22v-15h28v17h27v-25h-12M73 112v32h28v26H75m49-32v32h15m20-30v29h14" stroke="url(#ink)" stroke-width="11" stroke-linejoin="round"/>
+</g>
+<rect x="-21" y="100" width="280" height="5" rx="3" fill="#54ffef"/>
+</g>
+<path d="M64 263C41 343 235 350 434 272Q566 220 587 168" stroke="#d4e6ff" stroke-width="1.6" opacity=".85"/>
+<circle cx="112" cy="178" r="15" fill="url(#ball)"/><circle cx="476" cy="257" r="23" fill="url(#purple)"/><circle cx="521" cy="89" r="9" fill="url(#ball)"/>
+<circle cx="145" cy="323" r="5" fill="white"/><use href="#star" x="138" y="91"/><use href="#star" x="480" y="133"/><use href="#star" x="377" y="368"/>
+</svg>

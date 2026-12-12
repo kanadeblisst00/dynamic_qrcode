@@ -1,0 +1,368 @@
+package main
+
+import (
+	"encoding/json"
+	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/skip2/go-qrcode"
+)
+
+type Target struct {
+	ID, Label, URL, Image, Copy, Price, Original, Device string
+	Disabled                                             bool
+	Limit, Hits, Actions                                 int
+}
+type Project struct {
+	Pool                                                                   []string
+	Slug, Kind, Title, Note, Mode, Audience, Fallback, Merge, Hours, Cover string
+	Domain, Entry, Landing                                                 string
+	Disabled, Sticky, Notify, Repeat                                       bool
+	Expires, Created, Updated                                              int64
+	Interval, Limit, Version, Hits, Today, Actions, Remaining              int
+	Targets                                                                []Target
+	Blocked                                                                []string
+	URL                                                                    string
+	Owner                                                                  int `json:"-"`
+	cursor                                                                 int
+}
+
+func httpURL(s string) bool {
+	u, e := url.Parse(s)
+	return e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(s, "\\ \r\n\t") && len(s) <= 4096
+}
+func externalURL(s string) bool {
+	if httpURL(s) {
+		return true
+	}
+	u, e := url.Parse(s)
+	return e == nil && (u.Scheme == "weixin" || u.Scheme == "snssdk1128" || u.Scheme == "aweme") && u.Hostname() != "" && !strings.ContainsAny(s, "\\ \r\n\t")
+}
+
+var slugRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,48}$`)
+var mediaRE = regexp.MustCompile(`^/media/[a-f0-9]{32}$`)
+var hoursRE = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$`)
+
+func (q *request) picture(s string) string {
+	if s == "" {
+		return ""
+	}
+	for _, prefix := range []string{q.base, q.settings.ImageBase} {
+		if prefix != "" && strings.HasPrefix(s, prefix+"/media/") {
+			s = strings.TrimPrefix(s, prefix)
+			break
+		}
+	}
+	if mediaRE.MatchString(s) {
+		var own bool
+		check(q.row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=? AND owner=?)", strings.TrimPrefix(s, "/media/"), q.user.ID).Scan(&own))
+		require(own, "素材不存在或无权使用")
+	} else {
+		require(httpURL(s), "请填写完整的图片地址或从素材库选择")
+	}
+	return s
+}
+func (q *request) imageURL(s string) string {
+	if !mediaRE.MatchString(s) {
+		return s
+	}
+	if q.settings.ImageBase != "" {
+		return q.settings.ImageBase + s
+	}
+	return q.base + s
+}
+func (q *request) domainAllowed(d string, u User) bool {
+	if d == "" {
+		return true
+	}
+	domains, limited := q.settings.TeamDomains[u.Team]
+	return slices.Contains(q.settings.Domains, d) && (u.Admin || !limited || slices.Contains(domains, d))
+}
+func (p Project) domains() []string { return append([]string{p.Domain, p.Entry, p.Landing}, p.Pool...) }
+func (q *request) validate(p *Project, old Project) {
+	q.allow(p.Kind)
+	require(slices.Contains(kinds, p.Kind), "项目类型无效")
+	p.Title = strings.TrimSpace(p.Title)
+	require(p.Title != "" && utf8.RuneCountInString(p.Title) <= 100 && len(p.Note) <= 4096, "请填写 100 字以内的标题并检查备注")
+	if p.Slug == "" {
+		p.Slug = token(4)
+	}
+	require(slugRE.MatchString(p.Slug) && !slices.Contains([]string{"api", "web", "media", "console", "install", "event", "claim", "qr"}, p.Slug), "短码需为 3 至 48 位字母、数字、下划线或连字符，且不能是保留名称")
+	if p.Mode == "" {
+		p.Mode = "sequence"
+	}
+	if p.Mode == "list" || p.Mode == "carousel" {
+		require((p.Kind == "shop" || p.Kind == "collection") && !p.Sticky, "此项目不支持多目标同时展示")
+	}
+	require(slices.Contains([]string{"sequence", "round", "random", "device", "carousel", "list"}, p.Mode), "分配模式无效")
+	require(slices.Contains([]string{"", "wechat", "ios", "android", "mobile", "desktop", "qq", "douyin"}, p.Audience), "访问限制无效")
+	require(p.Hours == "" || hoursRE.MatchString(p.Hours), "请使用 09:00-18:00 格式")
+	require(len(p.Pool) == 0 || p.Kind == "short" && len(p.Pool) <= 50 && p.Landing == "", "轮询落地域名时请留空固定落地域名")
+	for _, domain := range p.domains() {
+		require(q.domainAllowed(domain, q.user), "请选择已配置的域名")
+	}
+	require(p.Fallback == "" || httpURL(p.Fallback), "备用链接无效")
+	require(p.Limit >= 0 && p.Interval >= 0 && p.Interval <= 31536000 && p.Expires >= 0, "上限或间隔无效")
+	if p.Merge != "" {
+		require(p.Kind == "group" && p.Slug != p.Merge, "仅群活码支持并流到其他群")
+		dst := q.owned(p.Merge)
+		require(dst.Kind == "group" && dst.Merge == "", "请选择没有并流的群活码")
+		var incoming int
+		check(q.row("SELECT count(*) FROM projects WHERE owner=? AND json_extract(data,'$.Merge')=?", q.user.ID, p.Slug).Scan(&incoming))
+		require(incoming == 0, "被并流的项目不能再次并流")
+	}
+	for _, d := range p.Pool {
+		require(d != "", "轮询域名不能为空")
+	}
+	p.Cover = q.picture(p.Cover)
+	require(len(p.Targets) <= 100 && len(p.Blocked) <= 1000, "目标或黑名单数量超出限制")
+	for _, ip := range p.Blocked {
+		require(net.ParseIP(ip) != nil || p.Kind == "codes" && username.MatchString(ip), "黑名单格式错误")
+	}
+	require(len(p.Targets) > 0 || p.Kind == "codes" || p.Merge != "", "请添加至少一个目标")
+	seen := map[string]bool{}
+	for i := range p.Targets {
+		t := &p.Targets[i]
+		t.Image = q.picture(t.Image)
+		if t.ID != "" {
+			require(slices.ContainsFunc(old.Targets, func(v Target) bool { return v.ID == t.ID }) && !seen[t.ID], "无效的目标编号")
+		} else {
+			t.ID = token(8)
+		}
+		seen[t.ID] = true
+		require(t.Limit >= 0 && len(t.Label) <= 500 && len(t.Copy) <= 8192 && len(t.Price) <= 60 && len(t.Original) <= 60, "请检查目标内容及阈值")
+		require(slices.Contains([]string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}, t.Device), "设备类型无效")
+		require(t.URL == "" || httpURL(t.URL) || p.Kind == "external" && externalURL(t.URL), "请填写有效的目标链接")
+		switch p.Kind {
+		case "group", "service":
+			require(t.Image != "" || t.URL != "", "请提供二维码图片或链接")
+			if t.Image == "" {
+				_, err := qrcode.New(t.URL, qrcode.Medium)
+				require(err == nil, "链接过长，无法生成二维码")
+			}
+		case "shop":
+			require(t.Copy != "" || t.URL != "", "请填写淘口令或商品链接")
+		case "external", "collection":
+			require(t.Image != "" || t.URL != "", "请填写图片或跳转地址")
+		case "codes":
+			fail(400, "请通过库存管理导入卡密")
+		default:
+			require(t.URL != "", "请提供目标链接")
+		}
+		t.Hits, t.Actions = 0, 0
+	}
+	require(len(encode(p)) <= 256<<10, "项目内容过长，请减少目标或缩短文案")
+	p.Owner = q.user.ID
+	p.Hits, p.Today, p.Actions, p.Remaining = 0, 0, 0, 0
+	p.URL = ""
+}
+
+const projectSelect = `SELECT slug,owner,kind,data,created,updated,version,cursor FROM projects `
+
+func (q *request) readProject(s scanner) Project {
+	var raw, slug, kind string
+	var owner, version, cursor int
+	var created, updated int64
+	if !found(s.Scan(&slug, &owner, &kind, &raw, &created, &updated, &version, &cursor)) {
+		fail(404, "项目不存在")
+	}
+	var p Project
+	check(json.Unmarshal([]byte(raw), &p))
+	p.Owner, p.Slug, p.Kind, p.Version, p.Created, p.Updated, p.cursor = owner, slug, kind, version, created, updated, cursor
+	base := p.Domain
+	if base == "" {
+		base = q.base
+	}
+	p.URL = base + "/s/" + slug
+	return p
+}
+func (q *request) load(slug string) Project {
+	return q.readProject(q.row(projectSelect+"WHERE slug=?", slug))
+}
+func (q *request) owned(slug string) Project {
+	p := q.readProject(q.row(projectSelect+"WHERE slug=? AND owner=?", slug, q.user.ID))
+	q.allow(p.Kind)
+	return p
+}
+func (q *request) summary(p *Project) {
+	check(q.row(`SELECT count(*),count(*) FILTER(WHERE day=?),count(*) FILTER(WHERE action<>'') FROM hits WHERE slug=?`, q.nowTime.Format(time.DateOnly), p.Slug).Scan(&p.Hits, &p.Today, &p.Actions))
+	if p.Kind == "codes" {
+		check(q.row("SELECT count(*) FROM stock WHERE slug=? AND claimant IS NULL", p.Slug).Scan(&p.Remaining))
+	}
+	rs := q.rows("SELECT e.target,count(*),count(*) FILTER(WHERE h.action<>'' AND h.target=e.target) FROM exposures e JOIN hits h ON e.receipt=h.receipt WHERE e.slug=? GROUP BY e.target", p.Slug)
+	for rs.Next() {
+		var id string
+		var hits, actions int
+		check(rs.Scan(&id, &hits, &actions))
+		for i, t := range p.Targets {
+			if t.ID == id {
+				p.Targets[i].Hits = hits
+				p.Targets[i].Actions = actions
+			}
+		}
+	}
+	check(rs.Err())
+}
+func (q *request) list() {
+	q.login(true)
+	rows := q.rows(projectSelect+"WHERE owner=? ORDER BY updated DESC,rowid DESC", q.user.ID)
+	projects := []Project{}
+	for rows.Next() {
+		p := q.readProject(rows)
+		if q.user.can(p.Kind) && (!q.apiKey || p.Kind == "channel" || p.Kind == "short") {
+			projects = append(projects, p)
+		}
+	}
+	check(rows.Err())
+	for i := range projects {
+		q.summary(&projects[i])
+	}
+	q.send(projects)
+}
+func (q *request) insert(p Project) Project {
+	q.validate(&p, Project{})
+	if p.Kind == "group" && !q.user.Admin && q.user.Quota > 0 {
+		var n int
+		check(q.row("SELECT count(*) FROM projects WHERE owner=? AND kind='group'", q.user.ID).Scan(&n))
+		require(n < q.user.Quota, "群活码创建额度已用尽")
+	}
+	r := q.exec("INSERT OR IGNORE INTO projects(slug,owner,kind,data,created,updated) VALUES(?,?,?,?,?,?)", p.Slug, q.user.ID, p.Kind, encode(p), q.unix(), q.unix())
+	if n, _ := r.RowsAffected(); n != 1 {
+		fail(409, "此短码已被使用")
+	}
+	return q.load(p.Slug)
+}
+func (q *request) save() {
+	q.login(true)
+	var p Project
+	decode(q.r, &p)
+	if slug := q.r.PathValue("slug"); slug != "" {
+		old := q.owned(slug)
+		require(p.Kind == old.Kind && (p.Slug == "" || p.Slug == slug), "无法更改类型或短码")
+		if p.Version != old.Version {
+			fail(409, "项目已更新，请刷新后再编辑")
+		}
+		p.Slug = slug
+		q.validate(&p, old)
+		q.update(p)
+		p = q.load(slug)
+	} else {
+		p = q.insert(p)
+	}
+	q.summary(&p)
+	q.send(p)
+}
+func (q *request) update(p Project) {
+	q.exec("UPDATE projects SET data=?,updated=?,version=version+1 WHERE slug=? AND owner=?", encode(p), q.unix(), p.Slug, q.user.ID)
+}
+func (q *request) batch() {
+	q.login(true)
+	var items []Project
+	decode(q.r, &items)
+	require(len(items) > 0 && len(items) <= 100, "每批可创建 1 至 100 条")
+	for i, p := range items {
+		require(p.Kind == "short", "仅支持批量创建短网址")
+		items[i] = q.insert(p)
+	}
+	q.send(items)
+}
+func (q *request) remove() {
+	q.login(true)
+	p := q.owned(q.r.PathValue("slug"))
+	var n int
+	check(q.row("SELECT count(*) FROM projects WHERE owner=? AND json_extract(data,'$.Merge')=?", q.user.ID, p.Slug).Scan(&n))
+	require(n == 0, "请先解除其他群活码对本项目的并流")
+	q.exec("DELETE FROM projects WHERE slug=?", p.Slug)
+	q.send(object{})
+}
+func (q *request) details() {
+	q.login(true)
+	p := q.owned(q.r.PathValue("slug"))
+	q.summary(&p)
+	type Visit struct {
+		IP, Device, App, Campaign, Target string
+		Count                             int
+		Last                              int64
+	}
+	visits := []Visit{}
+	rs := q.rows(`SELECT ip,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=? GROUP BY ip,device,app,campaign,target ORDER BY max(at) DESC LIMIT 500`, p.Slug)
+	for rs.Next() {
+		var v Visit
+		check(rs.Scan(&v.IP, &v.Device, &v.App, &v.Campaign, &v.Target, &v.Count, &v.Last))
+		visits = append(visits, v)
+	}
+	check(rs.Err())
+	data := object{"Project": p, "Visits": visits}
+	if p.Kind == "codes" {
+		data["Stock"] = q.stock(p)
+	}
+	q.send(data)
+}
+func (q *request) action() {
+	q.login(true)
+	p := q.owned(q.r.PathValue("slug"))
+	var in struct {
+		Target, CSV, Value string
+		ID                 int
+		Disabled           bool
+	}
+	decode(q.r, &in)
+	switch q.r.PathValue("op") {
+	case "status":
+		p.Disabled = in.Disabled
+		q.update(p)
+	case "reset":
+		if in.Target == "" {
+			q.exec("DELETE FROM hits WHERE slug=?", p.Slug)
+			q.exec("DELETE FROM sticky WHERE slug=?", p.Slug)
+			q.exec("UPDATE projects SET cursor=0 WHERE slug=?", p.Slug)
+		} else {
+
+			q.exec("DELETE FROM exposures WHERE slug=? AND target=?", p.Slug, in.Target)
+			q.exec("DELETE FROM sticky WHERE slug=? AND target=?", p.Slug, in.Target)
+		}
+	case "import", "discard", "edit-code", "clear-stock":
+		require(p.Kind == "codes", "仅适用于卡密")
+		q.changeStock(p, in.CSV, in.Value, in.ID)
+	default:
+		fail(404, "操作不存在")
+	}
+	q.send(object{})
+}
+func (q *request) stats() {
+	q.login(false)
+	type Day struct {
+		Date                    string
+		Hits, Visitors, Actions int
+	}
+	days := make([]Day, 30)
+	hours := [24]int{}
+	for i := range days {
+		days[i].Date = q.nowTime.AddDate(0, 0, i-29).Format(time.DateOnly)
+	}
+	filter := ` FROM hits h JOIN projects p ON p.slug=h.slug WHERE p.owner=? AND (? OR instr(','||?||',',','||p.kind||',')>0) `
+	rs := q.rows("SELECT day,count(*),count(DISTINCT ip),count(*) FILTER(WHERE action<>'')"+filter+"AND day>=? GROUP BY day", q.user.ID, q.user.Admin, q.user.Modules, days[0].Date)
+	for rs.Next() {
+		var d Day
+		check(rs.Scan(&d.Date, &d.Hits, &d.Visitors, &d.Actions))
+		for i := range days {
+			if days[i].Date == d.Date {
+				days[i] = d
+			}
+		}
+	}
+	check(rs.Err())
+	rs = q.rows("SELECT hour,count(*)"+filter+"AND day=? GROUP BY hour", q.user.ID, q.user.Admin, q.user.Modules, days[29].Date)
+	for rs.Next() {
+		var h, n int
+		check(rs.Scan(&h, &n))
+		hours[h] = n
+	}
+	check(rs.Err())
+	q.send(object{"Days": days, "Hours": hours})
+}
