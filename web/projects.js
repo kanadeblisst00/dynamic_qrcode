@@ -124,6 +124,7 @@ export function edit(c, k, p = {}) {
     async (v) => {
       const project = {
         Kind: k,
+        ProjectID: p.ProjectID,
         Version: p.Version,
         Targets: [],
         Repeat: !!v.Repeat,
@@ -252,8 +253,27 @@ function share(p) {
   )
   $('.qr button', d).onclick = () => copy(p.URL)
 }
+const projectPath = (p, action = '') =>
+  `projects/${p.Slug}${action}?project=${p.ProjectID}&version=${p.Version}`
+
+function bindAction(button, action) {
+  button.onclick = async () => {
+    if (button.disabled) return
+    button.disabled = true
+    try {
+      await action()
+    } catch (error) {
+      toast(error.message)
+    } finally {
+      button.disabled = false
+    }
+  }
+}
+
 async function detail(c, p) {
-  const { Visits, Project: x } = await api('projects/' + p.Slug)
+  const previous = $('#dialog form')
+  const { Visits, Project: x } = await api(projectPath(p) + '&view=visits')
+  if (!previous?.isConnected || !$('#dialog').open) return
   const d = modal(
     '访问详情',
     `<h3>${esc(x.Title)}</h3><p>累计 ${x.Hits} 次 · 今日 ${x.Today} 次 · 互动 ${x.Actions} 次</p>
@@ -261,52 +281,83 @@ async function detail(c, p) {
  <div class="spread"><h3>最近来源</h3><button type="button" data-reset="" class="danger">清空访问数据</button></div>
  ${Visits.map((v) => `<div class="line"><span>${esc(v.IP)} · ${esc(v.Device)} / ${esc(v.App)}<small>${fmt(v.Last)} ${esc(v.Campaign)}</small></span><b>${v.Count} 次</b></div>`).join('') || empty('暂无访问记录')}`,
   )
-  $$('[data-reset]', d).forEach(
-    (el) =>
-      (el.onclick = async () => {
-        if (confirm('清除相应访问数据及分配记录？')) {
-          await post('projects/' + p.Slug + '/reset', { Target: el.dataset.reset })
-          await c.refresh()
-          detail(c, p)
-        }
-      }),
-  )
+  for (const el of $$('[data-reset]', d)) {
+    bindAction(el, async () => {
+      if (!confirm('清除相应访问数据及分配记录？')) return
+      await post(projectPath(p, '/reset'), { Target: el.dataset.reset })
+      await c.refresh()
+      if (el.isConnected && d.open) await detail(c, p)
+    })
+  }
 }
 async function stock(c, p) {
-  const { Stock, Project: x } = await api('projects/' + p.Slug)
   const d = modal(
     '卡密库存',
-    `<h3>${esc(x.Title)} · 剩余 ${x.Remaining} 份</h3>
+    `<h3 id="stock-title">${esc(p.Title)}</h3>
  ${area('CSV', '批量导入', '', '每行一条，支持 CSV 第一列')}
  <input id="csv" type="file" accept=".csv,.txt"><div class="spread"><button type="button" class="primary" id="import">导入库存</button><button type="button" class="danger" id="clear">清空未领取</button></div>
- ${Stock.map((t) => `<div class="line"><span>${esc(t.Value)}<small>${t.Claimant ? esc(t.Claimant) + ' · ' + fmt(t.Claimed) : '待领取'}</small></span>${!t.Claimant ? `<button type="button" data-code="${t.ID}">编辑</button><button type="button" data-discard="${t.ID}">删除</button>` : ''}</div>`).join('') || empty('尚未导入卡密')}`,
+ <div id="stock-page" aria-live="polite">正在读取库存…</div>`,
   )
-  const change = async (op, v) => {
-    await post('projects/' + p.Slug + '/' + op, v)
-    await c.refresh()
-    stock(c, p)
+  const page = $('#stock-page', d)
+  const input = $('textarea', d)
+  const csv = $('#csv', d)
+  const cursors = [0]
+  let busy = false
+  async function load(index, op, data) {
+    if (busy) return
+    busy = true
+    const controls = $$('button:not([data-close]), textarea, input', d).filter((el) => !el.disabled)
+    controls.forEach((el) => (el.disabled = true))
+    try {
+      if (op) {
+        await post(projectPath(p, '/' + op), data)
+        if (op === 'import') {
+          input.value = ''
+          csv.value = ''
+        }
+        await c.refresh()
+      }
+      if (!page.isConnected || !d.open) return
+      const { Stock, Remaining, Next } = await api(projectPath(p) + '&view=stock&after=' + cursors[index])
+      if (!page.isConnected || !d.open) return
+      if (Next) cursors[index + 1] = Next
+      $('#stock-title', d).textContent = p.Title + ' · 剩余 ' + Remaining + ' 份'
+      page.innerHTML = `<div class="spread"><button type="button" id="previous" ${index ? '' : 'disabled'}>上一页</button>
+        <small>第 ${index + 1} 页</small><button type="button" id="next" ${Next ? '' : 'disabled'}>下一页</button></div>
+        ${Stock.map((t) => `<div class="line"><span>${esc(t.Value)}<small>${t.Claimant ? esc(t.Claimant) + ' · ' + fmt(t.Claimed) : '待领取'}</small></span>${!t.Claimant ? `<button type="button" data-code="${t.ID}">编辑</button><button type="button" data-discard="${t.ID}">删除</button>` : ''}</div>`).join('') || empty('尚未导入卡密')}`
+      $('#previous', page).onclick = () => load(index - 1)
+      $('#next', page).onclick = () => load(index + 1)
+      page.onclick = (e) => {
+        const el = e.target.closest('[data-discard], [data-code]')
+        if (!el) return
+        if (el.dataset.discard) {
+          if (confirm('删除这条卡密？'))
+            load(index && Stock.length === 1 && !Next ? index - 1 : index, 'discard', { ID: +el.dataset.discard })
+        } else {
+          const ID = +el.dataset.code
+          const Value = prompt('修改卡密', Stock.find((item) => item.ID === ID).Value)
+          if (Value) load(index, 'edit-code', { ID, Value })
+        }
+      }
+    } catch (error) {
+      if (page.isConnected && d.open) {
+        if (!page.children.length) page.textContent = '库存读取失败，请关闭后重试'
+        toast(error.message)
+      }
+    } finally {
+      controls.forEach((el) => (el.disabled = false))
+      busy = false
+    }
   }
-  $('#csv', d).onchange = async (e) => {
+  csv.onchange = async (e) => {
     const file = e.target.files[0]
     if (!file) return
-    const input = $('textarea', d)
-    input.value = await file.text()
+    const text = await file.text()
+    if (csv.files[0] === file) input.value = text
   }
-  $('#import', d).onclick = () => change('import', { CSV: $('textarea', d).value })
-  $('#clear', d).onclick = () => confirm('清空所有未领库存？') && change('clear-stock', {})
-  $$('[data-discard]', d).forEach(
-    (el) =>
-      (el.onclick = () =>
-        confirm('删除这条卡密？') && change('discard', { ID: +el.dataset.discard })),
-  )
-  $$('[data-code]', d).forEach(
-    (el) =>
-      (el.onclick = () => {
-        const ID = +el.dataset.code,
-          Value = prompt('修改卡密', Stock.find((s) => s.ID === ID).Value)
-        if (Value) change('edit-code', { ID, Value })
-      }),
-  )
+  $('#import', d).onclick = () => load(0, 'import', { CSV: input.value })
+  $('#clear', d).onclick = () => confirm('清空所有未领库存？') && load(0, 'clear-stock', {})
+  await load(0)
 }
 export function projectRows(c, list) {
   const rows = $('#rows', c.main)
@@ -337,20 +388,20 @@ export function projectRows(c, list) {
       esc(p.Title),
       `<div class="grid"><button type="button" id="info">访问详情</button><button type="button" id="direct">复制链接</button><button type="button" id="status">${p.Disabled ? '启用' : '停用'}项目</button><button type="button" class="danger" id="delete">删除项目</button></div>`,
     )
-    $('#info', d).onclick = () => detail(c, p)
+    const form = $('form', d)
+    bindAction($('#info', d), () => detail(c, p))
     $('#direct', d).onclick = () => copy(p.URL)
-    $('#status', d).onclick = async () => {
-      await post('projects/' + p.Slug + '/status', { Disabled: !p.Disabled })
-      d.close()
-      c.refresh()
-    }
-    $('#delete', d).onclick = async () => {
-      if (confirm('永久删除项目、访问数据及相关库存？')) {
-        await api('projects/' + p.Slug, 'DELETE')
-        d.close()
-        c.refresh()
-      }
-    }
+    bindAction($('#status', d), async () => {
+      await post(projectPath(p, '/status'), { Disabled: !p.Disabled })
+      if (form.isConnected && d.open) d.close()
+      await c.refresh()
+    })
+    bindAction($('#delete', d), async () => {
+      if (!confirm('永久删除项目、访问数据及相关库存？')) return
+      await api(projectPath(p), 'DELETE')
+      if (form.isConnected && d.open) d.close()
+      await c.refresh()
+    })
   }
 }
 export function projectList(c) {

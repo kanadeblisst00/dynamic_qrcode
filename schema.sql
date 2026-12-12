@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS stock (
     UNIQUE (slug, value)
 );
 CREATE INDEX IF NOT EXISTS stock_idx ON stock (slug, identity);
+CREATE INDEX IF NOT EXISTS stock_page ON stock (slug, id);
 CREATE INDEX IF NOT EXISTS stock_available ON stock (slug, id) WHERE claimant IS NULL;
 
 CREATE TABLE IF NOT EXISTS exposures (

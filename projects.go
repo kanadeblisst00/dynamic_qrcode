@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,6 +29,7 @@ type Project struct {
 	Targets                                                                []Target
 	Blocked                                                                []string
 	URL                                                                    string
+	ProjectID                                                              int
 	Owner                                                                  int `json:"-"`
 	cursor                                                                 int
 }
@@ -48,7 +50,7 @@ var slugRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,48}$`)
 var mediaRE = regexp.MustCompile(`^/media/[a-f0-9]{32}$`)
 var hoursRE = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$`)
 
-func (q *request) picture(s string) string {
+func (q *request) picture(s string, ids map[string]bool) string {
 	if s == "" {
 		return ""
 	}
@@ -59,9 +61,7 @@ func (q *request) picture(s string) string {
 		}
 	}
 	if mediaRE.MatchString(s) {
-		var own bool
-		check(q.row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=$1 AND owner=$2)", strings.TrimPrefix(s, "/media/"), q.user.ID).Scan(&own))
-		require(own, "素材不存在或无权使用")
+		ids[strings.TrimPrefix(s, "/media/")] = true
 	} else {
 		require(httpURL(s), "请填写完整的图片地址或从素材库选择")
 	}
@@ -123,7 +123,8 @@ func (q *request) validate(p *Project, old Project) {
 	for _, d := range p.Pool {
 		require(d != "", "轮询域名不能为空")
 	}
-	p.Cover = q.picture(p.Cover)
+	assets := make(map[string]bool)
+	p.Cover = q.picture(p.Cover, assets)
 	require(len(p.Targets) <= 100 && len(p.Blocked) <= 1000, "目标或黑名单数量超出限制")
 	for _, ip := range p.Blocked {
 		require(net.ParseIP(ip) != nil || p.Kind == "codes" && username.MatchString(ip), "黑名单格式错误")
@@ -132,7 +133,7 @@ func (q *request) validate(p *Project, old Project) {
 	seen := map[string]bool{}
 	for i := range p.Targets {
 		t := &p.Targets[i]
-		t.Image = q.picture(t.Image)
+		t.Image = q.picture(t.Image, assets)
 		if t.ID != "" {
 			require(slices.ContainsFunc(old.Targets, func(v Target) bool { return v.ID == t.ID }) && !seen[t.ID], "无效的目标编号")
 		} else {
@@ -163,24 +164,35 @@ func (q *request) validate(p *Project, old Project) {
 		}
 		t.Hits, t.Actions = 0, 0
 	}
-	require(len(encode(p)) <= 256<<10, "项目内容过长，请减少目标或缩短文案")
+	if len(assets) > 0 {
+		ids := make([]string, 0, len(assets))
+		for id := range assets {
+			ids = append(ids, id)
+		}
+		var owned int
+		check(q.row("SELECT count(*) FROM assets WHERE owner=$1 AND id=ANY($2::text[])", q.user.ID, ids).Scan(&owned))
+		require(owned == len(ids), "素材不存在或无权使用")
+	}
 	p.Owner = q.user.ID
 	p.Hits, p.Today, p.Actions, p.Remaining = 0, 0, 0, 0
 	p.URL = ""
+	p.ProjectID = 0
+	require(len(encode(p)) <= 256<<10, "项目内容过长，请减少目标或缩短文案")
 }
 
-const projectSelect = `SELECT slug,owner,kind,data,created,updated,version,cursor FROM projects `
+const projectSelect = `SELECT slug,owner,kind,data,created,updated,version,cursor,seq FROM projects `
 
 func (q *request) readProject(s scanner) Project {
 	var raw, slug, kind string
-	var owner, version, cursor int
+	var owner, version, cursor, seq int
 	var created, updated int64
-	if !found(s.Scan(&slug, &owner, &kind, &raw, &created, &updated, &version, &cursor)) {
+	if !found(s.Scan(&slug, &owner, &kind, &raw, &created, &updated, &version, &cursor, &seq)) {
 		fail(404, "项目不存在")
 	}
 	var p Project
 	check(json.Unmarshal([]byte(raw), &p))
 	p.Owner, p.Slug, p.Kind, p.Version, p.Created, p.Updated, p.cursor = owner, slug, kind, version, created, updated, cursor
+	p.ProjectID = seq
 	base := p.Domain
 	if base == "" {
 		base = q.base
@@ -200,6 +212,10 @@ func (q *request) owned(slug string) Project {
 	stmt := projectSelect + "WHERE slug=$1 AND owner=$2"
 	if q.r.Method != "GET" {
 		stmt += " FOR NO KEY UPDATE"
+	} else if q.apiKey {
+		// Bearer reads update quota under READ COMMITTED. Keep the slug bound to
+		// this project until all dependent queries have finished.
+		stmt += " FOR KEY SHARE"
 	}
 	p := q.readProject(q.row(stmt, slug, q.user.ID))
 	q.allow(p.Kind)
@@ -250,11 +266,19 @@ func (q *request) summaries(projects ...*Project) {
 }
 func (q *request) list() {
 	q.login(true)
-	rows := q.rows(projectSelect+"WHERE owner=$1 ORDER BY updated DESC,seq DESC", q.user.ID)
+	stmt := projectSelect + "WHERE owner=$1"
+	if q.apiKey {
+		stmt += " AND kind IN ('short','channel')"
+	}
+	stmt += " ORDER BY updated DESC,seq DESC"
+	if q.apiKey {
+		stmt += " FOR KEY SHARE"
+	}
+	rows := q.rows(stmt, q.user.ID)
 	projects := []*Project{}
 	for rows.Next() {
 		p := q.readProject(rows)
-		if q.user.can(p.Kind) && (!q.apiKey || p.Kind == "channel" || p.Kind == "short") {
+		if q.user.can(p.Kind) {
 			projects = append(projects, &p)
 		}
 	}
@@ -282,7 +306,7 @@ func (q *request) save() {
 	if slug := q.r.PathValue("slug"); slug != "" {
 		old := q.owned(slug)
 		require(p.Kind == old.Kind && (p.Slug == "" || p.Slug == slug), "无法更改类型或短码")
-		if p.Version != old.Version {
+		if p.Version != old.Version || p.ProjectID != 0 && p.ProjectID != old.ProjectID {
 			fail(409, "项目已更新，请刷新后再编辑")
 		}
 		p.Slug = slug
@@ -309,9 +333,22 @@ func (q *request) batch() {
 	}
 	q.send(items)
 }
+
+// Console writes carry both values so deleting and recreating a slug cannot
+// make an old dialog valid again. Older API clients may omit the preconditions.
+func (q *request) checkRevision(p Project) {
+	params, err := url.ParseQuery(q.r.URL.RawQuery)
+	require(err == nil, "请求参数格式错误")
+	for key, want := range map[string]int{"version": p.Version, "project": p.ProjectID} {
+		if values, ok := params[key]; ok && (len(values) != 1 || values[0] != strconv.Itoa(want)) {
+			fail(409, "项目已变更，请刷新后重试")
+		}
+	}
+}
 func (q *request) remove() {
 	q.login(true)
 	p := q.owned(q.r.PathValue("slug"))
+	q.checkRevision(p)
 	var n int
 	check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND data->>'Merge'=$2", q.user.ID, p.Slug).Scan(&n))
 	require(n == 0, "请先解除其他群活码对本项目的并流")
@@ -321,6 +358,14 @@ func (q *request) remove() {
 func (q *request) details() {
 	q.login(true)
 	p := q.owned(q.r.PathValue("slug"))
+	q.checkRevision(p)
+	view := q.r.URL.Query().Get("view")
+	if view == "stock" {
+		require(p.Kind == "codes", "仅适用于卡密")
+		q.stockPage(p)
+		return
+	}
+	require(view == "" || view == "visits", "无效的详情类型")
 	q.summaries(&p)
 	type Visit struct {
 		IP, Device, App, Campaign, Target string
@@ -328,7 +373,7 @@ func (q *request) details() {
 		Last                              int64
 	}
 	visits := []Visit{}
-	rs := q.rows(`SELECT ip,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=$1 GROUP BY ip,device,app,campaign,target ORDER BY max(at) DESC LIMIT 500`, p.Slug)
+	rs := q.rows(`SELECT ip,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=$1 GROUP BY ip,device,app,campaign,target ORDER BY max(at) DESC,max(id) DESC LIMIT 500`, p.Slug)
 	for rs.Next() {
 		var v Visit
 		check(rs.Scan(&v.IP, &v.Device, &v.App, &v.Campaign, &v.Target, &v.Count, &v.Last))
@@ -336,14 +381,15 @@ func (q *request) details() {
 	}
 	check(rs.Err())
 	data := object{"Project": p, "Visits": visits}
-	if p.Kind == "codes" {
-		data["Stock"] = q.stock(p)
+	if p.Kind == "codes" && view == "" {
+		data["Stock"] = q.stock(p, 0, 0)
 	}
 	q.send(data)
 }
 func (q *request) action() {
 	q.login(true)
 	p := q.owned(q.r.PathValue("slug"))
+	q.checkRevision(p)
 	switch q.r.PathValue("op") {
 	case "status":
 		var in struct{ Disabled *bool }

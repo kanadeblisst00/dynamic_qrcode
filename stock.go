@@ -14,9 +14,29 @@ type Code struct {
 	Claimed         int64
 }
 
-func (q *request) stock(p Project) []Code {
+const stockPageSize = 100
+
+func (q *request) stockPage(p Project) {
+	after := 0
+	if raw := q.r.URL.Query().Get("after"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		require(err == nil && n >= 0, "库存游标无效")
+		after = n
+	}
+	items := q.stock(p, after, stockPageSize+1)
+	next := 0
+	if len(items) > stockPageSize {
+		items = items[:stockPageSize]
+		next = items[len(items)-1].ID
+	}
+	var remaining int
+	check(q.row("SELECT count(*) FROM stock WHERE slug=$1 AND claimant IS NULL", p.Slug).Scan(&remaining))
+	q.send(object{"Stock": items, "Remaining": remaining, "Next": next, "Title": p.Title})
+}
+
+func (q *request) stock(p Project, after, limit int) []Code {
 	items := []Code{}
-	rs := q.rows("SELECT id,value,coalesce(claimant,''),coalesce(claimed,0) FROM stock WHERE slug=$1 ORDER BY id", p.Slug)
+	rs := q.rows("SELECT id,value,coalesce(claimant,''),coalesce(claimed,0) FROM stock WHERE slug=$1 AND id>$2 ORDER BY id LIMIT NULLIF($3::bigint,0)", p.Slug, after, limit)
 	for rs.Next() {
 		var c Code
 		check(rs.Scan(&c.ID, &c.Value, &c.Claimant, &c.Claimed))

@@ -155,11 +155,19 @@ func signWX(ticket, nonce string, now int64, raw string) string {
 	page, _, _ := strings.Cut(raw, "#")
 	return fmt.Sprintf("%x", sha1.Sum([]byte(fmt.Sprintf("jsapi_ticket=%s&noncestr=%s&timestamp=%d&url=%s", ticket, nonce, now, page))))
 }
+func sharePath(u *url.URL, slug string) bool {
+	switch u.Path {
+	case "/s/", "/s/index.php", "/index.php":
+		return u.Query().Get("key") == slug
+	default:
+		return u.Path == "/s/"+slug || u.Path == "/"+slug
+	}
+}
 func (q *request) signature() {
 	p := q.load(q.r.PathValue("slug"))
 	raw := q.r.URL.Query().Get("url")
 	u, e := url.Parse(raw)
-	require(wxEnabled() && (p.Kind == "share" || p.Kind == "external") && !p.Disabled && e == nil && u.User == nil && slices.Contains([]string{q.base, p.Domain, p.Entry, p.Landing}, u.Scheme+"://"+u.Host) && (u.Path == "/s/"+p.Slug || u.Path == "/"+p.Slug), "请检查分享卡片的公开域名与配置")
+	require(wxEnabled() && (p.Kind == "share" || p.Kind == "external") && !p.Disabled && e == nil && u.User == nil && slices.Contains([]string{q.base, p.Domain, p.Entry, p.Landing}, u.Scheme+"://"+u.Host) && sharePath(u, p.Slug), "请检查分享卡片的公开域名与配置")
 	device, appName := source(q.r.UserAgent())
 	if !q.restriction(p, device, appName) {
 		fail(403, "此项目不允许从当前设备访问")

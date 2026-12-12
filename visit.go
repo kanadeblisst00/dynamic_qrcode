@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/skip2/go-qrcode"
 )
@@ -135,10 +136,6 @@ func (q *request) choose(p Project, device, visitor string) ([]Target, bool) {
 			return options, false
 		}
 	}
-	if p.Sticky && (p.Limit == 0 || p.Hits < p.Limit) {
-		q.exec("DELETE FROM sticky WHERE expires<=$1", q.unix())
-		q.exec(`INSERT INTO sticky VALUES($1,$2,$3,$4) ON CONFLICT(slug,visitor) DO UPDATE SET target=excluded.target,expires=excluded.expires`, p.Slug, visitor, options[i].ID, q.unix()+604800)
-	}
 	return []Target{options[i]}, false
 }
 func (q *request) record(p Project, target, device, client, campaign string) string {
@@ -162,15 +159,11 @@ func (q *request) visit() {
 		return
 	}
 	campaign := q.r.URL.Query().Get("utm_source")
-	if len(campaign) > 128 {
+	if len(campaign) > 128 || !utf8.ValidString(campaign) || strings.ContainsRune(campaign, 0) {
 		campaign = ""
 	}
 	var merged *Project
 	if p.Merge != "" {
-		if p.Limit > 0 && p.cursor >= p.Limit {
-			q.unavailable(p, "并流入口已达到上限")
-			return
-		}
 		dst := q.lockProject(p.Merge)
 		if dst.Owner != p.Owner || dst.Kind != "group" || !q.restriction(dst, device, client) {
 			fail(403, "并流目标不可用")
@@ -196,11 +189,17 @@ func (q *request) visit() {
 		}
 	}
 	visitor := q.cookie("visitor")
-	if p.Sticky && visitor == "" {
+	newVisitor := p.Sticky && visitor == ""
+	if newVisitor {
 		visitor = token(16)
 		q.setCookie("visitor", visitor, 604800)
 	}
-	options, repeat := q.choose(p, device, digest(visitor))
+	visitorHash := digest(visitor)
+	options, repeat := q.choose(p, device, visitorHash)
+	if !repeat && merged != nil && merged.Limit > 0 && merged.cursor >= merged.Limit {
+		q.unavailable(*merged, "并流入口已达到上限")
+		return
+	}
 	if !repeat && p.Limit > 0 && p.Hits >= p.Limit {
 		q.unavailable(p, "此项目已达到访问上限")
 		return
@@ -215,6 +214,10 @@ func (q *request) visit() {
 	}
 	receipt := ""
 	if !repeat {
+		if p.Sticky && len(options) > 0 {
+			q.exec("DELETE FROM sticky WHERE expires<=$1", q.unix())
+			q.exec(`INSERT INTO sticky VALUES($1,$2,$3,$4) ON CONFLICT(slug,visitor) DO UPDATE SET target=excluded.target,expires=excluded.expires`, p.Slug, visitorHash, t.ID, q.unix()+604800)
+		}
 		if merged != nil {
 			q.record(*merged, "merge", device, client, campaign)
 		}
@@ -228,6 +231,10 @@ func (q *request) visit() {
 		}
 	}
 	q.commit()
+	// An existing browser can start a new seven-day assignment on another project.
+	if !newVisitor && p.Sticky && !repeat && len(options) > 0 {
+		q.setCookie("visitor", visitor, 604800)
+	}
 	if merged != nil && merged.Notify && !repeat && merged.Limit > 0 && merged.cursor+1 == merged.Limit {
 		go notify(merged.Title)
 	}

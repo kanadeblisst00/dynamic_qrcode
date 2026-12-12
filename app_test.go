@@ -433,7 +433,10 @@ func TestUploadTypesDomainAndReferences(t *testing.T) {
 	if !bytes.Equal(f.call("GET", a.Path, nil, 200).Body.Bytes(), img.Bytes()) {
 		t.Fatal("image changed")
 	}
-	p := f.create(Project{Kind: "group", Title: "图", Targets: []Target{{Image: a.URL}}})
+	p := f.create(Project{Kind: "group", Title: "图", Cover: a.Path, Targets: []Target{{Image: a.URL}, {Image: a.Path}}})
+	bad := p
+	bad.Cover = "/media/" + token(16)
+	f.call("PUT", "/api/projects/"+p.Slug, bad, 400)
 	f.call("POST", "/api/manage/settings", object{"Settings": Settings{ImageBase: "https://img.example"}}, 200)
 	if !strings.Contains(f.call("GET", "/s/"+p.Slug, nil, 200).Body.String(), "https://img.example"+a.Path) {
 		t.Fatal("image origin ignored")
@@ -499,6 +502,12 @@ func TestWeChatSignatureAndMiniProgram(t *testing.T) {
 		if v.Signature != signWX("ticket", v.NonceStr, v.Timestamp, raw) {
 			t.Fatal("canonical URL mismatch")
 		}
+	}
+	for _, path := range []string{"/s/?key=", "/s/index.php?key="} {
+		raw := testBase + path + p.Slug + "&from=legacy"
+		endpoint := "/api/wx/" + p.Slug + "?url="
+		f.call("GET", endpoint+url.QueryEscape(raw), nil, 200)
+		f.call("GET", endpoint+url.QueryEscape(testBase+path+"other"), nil, 400)
 	}
 	if calls != 2 {
 		t.Fatal("ticket not cached")
@@ -867,5 +876,97 @@ func TestInvalidAdminChanges(t *testing.T) {
 	state := parsed[struct{ Settings Settings }](t, f.call("GET", "/api/state", nil, 200))
 	if state.Settings.BuyURL != "https://example.org/buy" || len(state.Settings.TeamDomains) > 0 {
 		t.Fatal("invalid change altered settings")
+	}
+}
+
+func TestStockViews(t *testing.T) {
+	f := setup(t)
+	p := f.create(Project{Kind: "codes", Title: "翻页"})
+	path := "/api/projects/" + p.Slug
+	var csv strings.Builder
+	for i := 1; i <= 101; i++ {
+		fmt.Fprintf(&csv, "code-%d\n", i)
+	}
+	f.call("POST", path+"/import", object{"CSV": csv.String()}, 200)
+	f.call("GET", "/s/"+p.Slug, nil, 200)
+	if strings.Contains(f.call("GET", path+"?view=visits", nil, 200).Body.String(), "Stock") {
+		t.Fatal("visit view included inventory")
+	}
+	type page struct {
+		Stock           []Code
+		Next, Remaining int
+		Visits          []object
+	}
+	a := parsed[page](t, f.call("GET", path+"?view=stock", nil, 200))
+	if len(a.Stock) != 100 || a.Next != a.Stock[99].ID || a.Remaining != 101 || a.Visits != nil {
+		t.Fatal("incorrect first page")
+	}
+	f.call("POST", path+"/discard", object{"ID": a.Stock[0].ID}, 200)
+	b := parsed[page](t, f.call("GET", path+fmt.Sprint("?view=stock&after=", a.Next), nil, 200))
+	if len(b.Stock) != 1 || b.Stock[0].Value != "code-101" || b.Next != 0 || b.Remaining != 100 {
+		t.Fatal("unstable cursor")
+	}
+	legacy := parsed[page](t, f.call("GET", path, nil, 200))
+	if len(legacy.Stock) != 100 || len(legacy.Visits) != 1 {
+		t.Fatal("legacy response changed")
+	}
+	f.call("GET", path+"?view=stock&after=-1", nil, 400)
+	f.call("GET", path+"?view=other", nil, 400)
+	m := f.member("another")
+	m.call("GET", path+"?view=stock", nil, 404)
+}
+
+func TestMergedStickyLimit(t *testing.T) {
+	f := setup(t)
+	p := sample("group")
+	p.Sticky = true
+	dst := f.create(p)
+	src := f.create(Project{Kind: "group", Title: "入口", Merge: dst.Slug, Limit: 1, Fallback: "https://example.org/full"})
+	v := *f
+	path := "/s/" + src.Slug
+	v.auth = v.call("GET", path, nil, 200).Result().Cookies()[0]
+	v.call("GET", path, nil, 200)
+	fresh := *f
+	fresh.auth = fresh.call("GET", path, nil, 302).Result().Cookies()[0]
+	fresh.call("GET", path, nil, 302)
+	other := f.create(p)
+	res := v.call("GET", "/s/"+other.Slug, nil, 200)
+	cookies := res.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].MaxAge != 604800 || cookies[0].Value != v.auth.Value {
+		t.Fatal("second allocation did not renew browser lifetime")
+	}
+	if f.get(src.Slug).Hits != 1 || f.get(dst.Slug).Hits != 1 {
+		t.Fatal("repeat or fallback counted")
+	}
+}
+
+func TestStaleConsoleActions(t *testing.T) {
+	f := setup(t)
+	p := f.create(sample("short"))
+	path := "/api/projects/" + p.Slug
+	f.call("GET", "/s/"+p.Slug, nil, 302)
+	p.Title = "新版"
+	updated := f.edit(p)
+	stale := fmt.Sprint("?version=", p.Version)
+	f.call("POST", path+"/status"+stale, object{"Disabled": true}, 409)
+	f.call("POST", path+"/reset"+stale, object{}, 409)
+	f.call("DELETE", path+stale, nil, 409)
+	if x := f.get(p.Slug); x.Disabled || x.Hits != 1 {
+		t.Fatal("stale changes applied")
+	}
+	f.call("DELETE", path+fmt.Sprint("?version=", updated.Version), nil, 200)
+	replacement := sample("short")
+	replacement.Slug = p.Slug
+	next := f.create(replacement)
+	if next.ProjectID == p.ProjectID || next.Version != p.Version {
+		t.Fatal("unexpected project generation")
+	}
+	f.call("DELETE", path+fmt.Sprintf("?version=%d&project=%d", p.Version, p.ProjectID), nil, 409)
+	p.Targets = nil
+	f.call("PUT", path, p, 409)
+	f.call("GET", "/s/"+next.Slug+"?utm_source=%00", nil, 302)
+	f.call("GET", "/s/"+next.Slug+"?utm_source=%ff", nil, 302)
+	if f.get(next.Slug).Hits != 2 {
+		t.Fatal("malformed tracking disrupted visit")
 	}
 }
