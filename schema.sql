@@ -106,3 +106,18 @@ CREATE TABLE IF NOT EXISTS exposures (
 );
 CREATE INDEX IF NOT EXISTS exposures_idx ON exposures (slug, target);
 CREATE INDEX IF NOT EXISTS exposure_receipt ON exposures (receipt);
+
+-- NULL preserves the original short/channel grants on pre-upgrade keys.
+ALTER TABLE tokens ADD COLUMN IF NOT EXISTS scopes text[];
+ALTER TABLE tokens ADD COLUMN IF NOT EXISTS parent_hash text REFERENCES tokens(hash) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS token_parent ON tokens(parent_hash) WHERE parent_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS api_audit (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    owner bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key_id text NOT NULL,
+    at bigint NOT NULL,
+    ip text NOT NULL,
+    operation text NOT NULL,
+    target text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS api_audit_owner ON api_audit(owner,id DESC);

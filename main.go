@@ -180,13 +180,17 @@ func main() {
 
 type request struct {
 	*app
-	w        http.ResponseWriter
-	r        *http.Request
-	tx       *sql.Tx
-	user     User
-	settings Settings
-	nowTime  time.Time
-	apiKey   bool
+	w           http.ResponseWriter
+	r           *http.Request
+	tx          *sql.Tx
+	user        User
+	settings    Settings
+	nowTime     time.Time
+	apiKey      bool
+	keyHash     string
+	scopes      []string
+	auditTarget string
+	auditAction string
 }
 
 func (q *request) unix() int64 { return q.nowTime.Unix() }
@@ -233,7 +237,28 @@ func (q *request) begin() {
 	check(q.row(stmt).Scan(&raw))
 	check(json.Unmarshal([]byte(raw), &q.settings))
 }
-func (q *request) commit() { check(q.tx.Commit()); q.tx = nil }
+func (q *request) commit() {
+	if q.apiKey || q.r.URL.Path == "/api/keys" && q.r.Method != "GET" {
+		id := "console"
+		if q.apiKey {
+			id = q.keyHash[:16]
+		}
+		target := q.auditTarget
+		if target == "" {
+			target = q.r.PathValue("slug") + q.r.PathValue("id")
+		}
+		op := strings.Replace(q.r.Pattern, "{op}", q.r.PathValue("op"), 1)
+		if q.r.Pattern == "GET /api/projects/{slug}" && q.r.URL.Query().Get("view") == "stock" {
+			op += "?view=stock"
+		}
+		if q.r.Pattern == "POST /api/keys" && q.auditAction != "" {
+			op += " " + q.auditAction
+		}
+		q.exec("INSERT INTO api_audit(owner,key_id,at,ip,operation,target) VALUES($1,$2,$3,$4,$5,$6)", q.user.ID, id, q.unix(), ipOf(q.r), op, target)
+	}
+	check(q.tx.Commit())
+	q.tx = nil
+}
 func (q *request) close() {
 	if q.tx != nil {
 		_ = q.tx.Rollback()
@@ -286,6 +311,11 @@ func (a *app) routes() http.Handler {
 	handle("POST /api/manage/{op}", (*request).manage)
 	handle("GET /api/manage", (*request).adminData)
 	handle("POST /api/keys", (*request).keys)
+	handle("PUT /api/keys", (*request).keys)
+	handle("GET /api/keys", (*request).listKeys)
+	handle("GET /api/audit", (*request).audit)
+	handle("GET /api/account", (*request).account)
+	handle("GET /api/settings", (*request).getSettings)
 	handle("GET /api/projects", (*request).list)
 	handle("POST /api/projects", (*request).save)
 	handle("POST /api/batch", (*request).batch)

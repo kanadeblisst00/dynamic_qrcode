@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -34,6 +35,8 @@ type Key struct {
 	ID, Name, IP string
 	Expires      int64
 	Quota, Used  int
+	Scopes       ScopeList `json:",omitempty"`
+	Parent       string    `json:",omitempty"`
 }
 
 var kinds = []string{"group", "service", "channel", "short", "shop", "share", "external", "frame", "collection", "codes"}
@@ -89,28 +92,22 @@ func (q *request) identify() bool {
 		if !q.user.can("api") {
 			return false
 		}
-		res := q.exec("UPDATE tokens SET used=used+1 WHERE hash=$1 AND (quota=0 OR used<quota)", hash)
-		if n, _ := res.RowsAffected(); n != 1 {
-			fail(429, "API 额度已用尽")
-		}
+		q.useKey(hash)
 	}
 	return ok
 }
-func (q *request) login(allowAPI bool) {
+func (q *request) login() {
 	if !q.identify() {
 		fail(401, "请重新登录或检查访问凭据")
 	}
-	if q.apiKey && !allowAPI {
-		fail(403, "此操作需要登录控制台")
-	}
 }
 func (q *request) allow(kind string) {
-	if !q.user.can(kind) || q.apiKey && (kind != "short" && kind != "channel") {
+	if !q.user.can(kind) {
 		fail(403, "无此模块权限")
 	}
 }
 func (q *request) admin() {
-	q.login(false)
+	q.login()
 	if !q.user.Admin {
 		fail(403, "需要管理员权限")
 	}
@@ -133,15 +130,11 @@ func (q *request) state() {
 			}
 		}
 		data["Settings"] = settings
-		keys := []Key{}
-		rs := q.rows("SELECT substr(hash,1,16),name,ip,expires,quota,used FROM tokens WHERE owner=$1 AND kind='api'", q.user.ID)
-		for rs.Next() {
-			var k Key
-			check(rs.Scan(&k.ID, &k.Name, &k.IP, &k.Expires, &k.Quota, &k.Used))
-			keys = append(keys, k)
+		if q.user.can("api") {
+			data["Keys"] = q.keyList()
+			data["Grants"] = q.user.grants()
 		}
-		check(rs.Err())
-		data["Keys"] = keys
+
 	}
 	q.send(data)
 }
@@ -178,6 +171,9 @@ func (q *request) auth() {
 	in.Name = strings.TrimSpace(in.Name)
 	in.Email = strings.TrimSpace(in.Email)
 	op := q.r.PathValue("op")
+	if q.r.Header.Get("Authorization") != "" && op != "password" {
+		fail(403, "身份验证流程不接受 API 密钥")
+	}
 	var id int
 	switch op {
 	case "setup":
@@ -235,7 +231,8 @@ func (q *request) auth() {
 			q.throttle("reset", 12)
 			require(found(q.row("DELETE FROM tokens WHERE hash=$1 AND kind='reset' AND expires>$2 RETURNING owner", digest(in.Token), q.unix()).Scan(&id)), "重置链接无效或已过期")
 		} else {
-			q.login(false)
+			q.login()
+			q.need("account:password")
 			id = q.user.ID
 			var hash string
 			check(q.row("SELECT hash FROM users WHERE id=$1", id).Scan(&hash))
@@ -246,47 +243,41 @@ func (q *request) auth() {
 	default:
 		fail(404, "操作不存在")
 	}
-	q.session(id)
+	if !q.apiKey {
+		q.session(id)
+	}
 	q.send(object{"ID": id})
-}
-func (q *request) keys() {
-	q.login(false)
-	q.allow("api")
-	var k Key
-	decode(q.r, &k)
-	if k.ID != "" {
-		q.exec("DELETE FROM tokens WHERE owner=$1 AND kind='api' AND substr(hash,1,16)=$2", q.user.ID, k.ID)
-		q.send(object{})
-		return
-	}
-	require(k.Name != "" && len(k.Name) <= 100 && k.Quota >= 0 && (k.Expires == 0 || k.Expires > q.unix()) && (k.IP == "" || net.ParseIP(k.IP) != nil), "请检查名称、额度、到期时间和 IP 地址")
-	if k.IP != "" {
-		k.IP = net.ParseIP(k.IP).String()
-	}
-	t := token(32)
-	q.exec("INSERT INTO tokens(hash,kind,owner,name,quota,expires,ip) VALUES($1,'api',$2,$3,$4,$5,$6)", digest(t), q.user.ID, k.Name, k.Quota, k.Expires, k.IP)
-	q.send(object{"Token": t})
 }
 func (q *request) adminData() {
 	q.admin()
-	users := []User{}
-	teams := []Team{}
-	rs := q.rows(selectUsers + "ORDER BY u.id")
-	for rs.Next() {
-		var u User
-		u.read(rs)
-		users = append(users, u)
+	if !q.permitted("users:read") && !q.permitted("groups:read") {
+		fail(403, "没有成员或用户组读取权限")
 	}
-	check(rs.Err())
-	rs = q.rows("SELECT id,name,modules,quota FROM teams ORDER BY id")
-	for rs.Next() {
-		var t Team
-		check(rs.Scan(&t.ID, &t.Name, &t.Modules, &t.Quota))
-		t.Domains = q.settings.TeamDomains[t.ID]
-		teams = append(teams, t)
+	data := object{}
+	if q.permitted("users:read") {
+		users := []User{}
+		rs := q.rows(selectUsers + "ORDER BY u.id")
+		for rs.Next() {
+			var u User
+			u.read(rs)
+			users = append(users, u)
+		}
+		check(rs.Err())
+		data["Users"] = users
 	}
-	check(rs.Err())
-	q.send(object{"Users": users, "Teams": teams})
+	if q.permitted("groups:read") {
+		teams := []Team{}
+		rs := q.rows("SELECT id,name,modules,quota FROM teams ORDER BY id")
+		for rs.Next() {
+			var t Team
+			check(rs.Scan(&t.ID, &t.Name, &t.Modules, &t.Quota))
+			t.Domains = q.settings.TeamDomains[t.ID]
+			teams = append(teams, t)
+		}
+		check(rs.Err())
+		data["Teams"] = teams
+	}
+	q.send(data)
 }
 func (q *request) manage() {
 	q.admin()
@@ -300,9 +291,11 @@ func (q *request) manage() {
 	u, t := in.User, in.Team
 	switch q.r.PathValue("op") {
 	case "invite":
+		q.need("users:invite")
 		q.send(object{"Token": q.token("invite", q.user.ID, 7*86400)})
 		return
 	case "settings":
+		q.need("settings:write")
 		require(in.Settings != nil, "请提交系统设置")
 		s := *in.Settings
 		require(s.ImageBase == "" || origin(s.ImageBase), "图片域名只能包含协议、主机和端口")
@@ -324,11 +317,16 @@ func (q *request) manage() {
 		}
 		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(s))
 	case "user":
+		if u.ID == 0 {
+			q.need("users:create")
+		} else {
+			q.need("users:update")
+		}
 		var n int
 		check(q.row("SELECT count(*) FROM teams WHERE id=$1", u.Team).Scan(&n))
 		require(n == 1, "用户组不存在")
 		if u.ID == 0 {
-			q.newUser(u.Name, u.Email, in.Password, false, u.Disabled, u.Team, u.Expires)
+			u.ID = q.newUser(u.Name, u.Email, in.Password, false, u.Disabled, u.Team, u.Expires)
 		} else {
 			require(u.ID != q.user.ID, "不能在此修改自己的账号")
 			validateEmail(u.Email)
@@ -344,9 +342,15 @@ func (q *request) manage() {
 			q.exec("DELETE FROM tokens WHERE owner=$1", u.ID)
 		}
 	case "delete-user":
+		q.need("users:delete")
 		require(u.ID != q.user.ID, "不能删除自己的账号")
 		q.exec("DELETE FROM users WHERE id=$1 AND NOT admin", u.ID)
 	case "team":
+		if t.ID == 0 {
+			q.need("groups:create")
+		} else {
+			q.need("groups:update")
+		}
 		for _, k := range strings.Split(t.Modules, ",") {
 			require(k == "" || slices.Contains(kinds, k) || k == "api" || k == "assets", "无效的模块权限")
 		}
@@ -375,6 +379,7 @@ func (q *request) manage() {
 		}
 		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(q.settings))
 	case "delete-team":
+		q.need("groups:delete")
 		var n int
 		check(q.row("SELECT count(*) FROM users WHERE team=$1", t.ID).Scan(&n))
 		require(t.ID != 1 && n == 0, "默认组或有成员的组不能删除")
@@ -384,5 +389,127 @@ func (q *request) manage() {
 	default:
 		fail(404, "操作不存在")
 	}
+	var target int
+	switch q.r.PathValue("op") {
+	case "user", "delete-user":
+		target = u.ID
+	case "team", "delete-team":
+		target = t.ID
+	}
+	if q.apiKey && target != 0 {
+		q.auditTarget = strconv.Itoa(target)
+		q.send(object{"ID": target})
+		return
+	}
 	q.send(object{})
+}
+
+func (q *request) account() {
+	q.login()
+	q.need("account:read")
+	var domains []string
+	for _, d := range q.settings.Domains {
+		if q.domainAllowed(d, q.user) {
+			domains = append(domains, d)
+		}
+	}
+	q.send(object{"User": q.user, "Domains": domains, "Scopes": q.scopes})
+}
+func (q *request) getSettings() {
+	q.admin()
+	q.need("settings:read")
+	q.send(q.settings)
+}
+func (q *request) keyList() []Key {
+	keys := []Key{}
+	rs := q.rows(`SELECT substr(hash,1,16),name,ip,expires,quota,used,coalesce(array_to_string(scopes,','),'legacy'),coalesce(substr(parent_hash,1,16),'')
+ FROM tokens WHERE owner=$1 AND kind='api' AND ($2='' OR parent_hash=$2) ORDER BY name,hash`, q.user.ID, q.keyHash)
+	defer rs.Close()
+	for rs.Next() {
+		var k Key
+		var raw string
+		check(rs.Scan(&k.ID, &k.Name, &k.IP, &k.Expires, &k.Quota, &k.Used, &raw, &k.Parent))
+		k.Scopes = strings.Split(raw, ",")
+		if raw == "legacy" {
+			k.Scopes = legacyScopes(q.user)
+		}
+		keys = append(keys, k)
+	}
+	check(rs.Err())
+	return keys
+}
+func (q *request) listKeys() {
+	q.login()
+	q.allow("api")
+	q.need("keys:read")
+	q.send(q.keyList())
+}
+func (q *request) keys() {
+	q.login()
+	q.allow("api")
+	var k Key
+	decode(q.r, &k)
+	edit := q.r.Method == "PUT"
+	require(!edit || k.ID != "", "请选择密钥")
+	var hash, parent string
+	if k.ID != "" {
+		if edit {
+			q.need("keys:update")
+		} else {
+			q.need("keys:revoke")
+			q.auditAction = "revoke"
+			require(k.Name == "" && k.Scopes == nil && k.IP == "" && k.Quota == 0 && k.Expires == 0 && k.Parent == "" && k.Used == 0, "撤销仅需 ID，修改请使用 PUT")
+		}
+		if !found(q.row(`SELECT hash,coalesce(parent_hash,'') FROM tokens WHERE owner=$1 AND kind='api' AND substr(hash,1,16)=$2 AND ($3='' OR parent_hash=$3) FOR UPDATE`, q.user.ID, k.ID, q.keyHash).Scan(&hash, &parent)) {
+			fail(404, "密钥不存在")
+		}
+		q.auditTarget = k.ID
+		if !edit {
+			q.exec("DELETE FROM tokens WHERE hash=$1", hash)
+			q.send(object{})
+			return
+		}
+	} else {
+		q.need("keys:create")
+		q.auditAction = "create"
+		parent = q.keyHash
+	}
+	k.Name = strings.TrimSpace(k.Name)
+	require(k.Name != "" && len(k.Name) <= 100 && k.Quota >= 0 && (k.Expires == 0 || k.Expires > q.unix()) && (k.IP == "" || net.ParseIP(k.IP) != nil), "请检查名称、额度、到期时间和 IP 地址")
+	if k.IP != "" {
+		k.IP = net.ParseIP(k.IP).String()
+	}
+	if k.Scopes == nil && !edit && !q.apiKey {
+		k.Scopes = legacyScopes(q.user)
+	}
+	grants := q.user.grants()
+	require(len(k.Scopes) > 0 && len(k.Scopes) <= len(grants), "请至少选择一项有效权限")
+	for i, s := range k.Scopes {
+		if !slices.Contains(grants, s) || !q.permitted(s) || parent != "" && strings.HasPrefix(s, "keys:") {
+			fail(403, "不能授予此权限")
+		}
+		require(!slices.Contains(k.Scopes[:i], s), "权限重复")
+	}
+	if parent != "" {
+		var raw string
+		check(q.row("SELECT array_to_string(scopes,',') FROM tokens WHERE hash=$1", parent).Scan(&raw))
+		allowed := strings.Split(raw, ",")
+		for _, s := range k.Scopes {
+			if !slices.Contains(allowed, s) {
+				fail(403, "不能超出上级密钥权限")
+			}
+		}
+	}
+	if edit {
+		q.exec("UPDATE tokens SET name=$2,quota=$3,expires=$4,ip=$5,scopes=$6 WHERE hash=$1", hash, k.Name, k.Quota, k.Expires, k.IP, k.Scopes)
+		// Never leave delegated grants valid after the issuing key changes.
+		q.exec("DELETE FROM tokens WHERE parent_hash=$1", hash)
+		q.send(object{})
+		return
+	}
+	t := token(32)
+	hash = digest(t)
+	q.auditTarget = hash[:16]
+	q.exec("INSERT INTO tokens(hash,kind,owner,name,quota,expires,ip,scopes,parent_hash) VALUES($1,'api',$2,$3,$4,$5,$6,$7,NULLIF($8,''))", hash, q.user.ID, k.Name, k.Quota, k.Expires, k.IP, k.Scopes, parent)
+	q.send(object{"Token": t, "ID": q.auditTarget})
 }

@@ -65,45 +65,94 @@ async function assets(c) {
       }),
   )
 }
+const scopeModules = {
+  ...names, stock: '卡密库存', keys: '密钥管理', users: '成员', groups: '用户组',
+}
+const scopeActions = {
+  read: '查看', create: '创建', update: '编辑', status: '启停', reset: '清零',
+  delete: '删除', stats: '工作台统计', scheme: '生成小程序链接', import: '导入',
+  edit: '修改', discard: '删除单条', clear: '清空未领', claim: '领取', upload: '上传',
+  revoke: '撤销', audit: '查看审计', invite: '邀请', write: '保存', password: '修改密码',
+}
 function apiKeys(c) {
+  const { Keys, Grants } = c.state
+  const modules = (k) => [...new Set((k.Scopes || []).map((s) => scopeModules[s.split(':')[0]]))]
+  const children = (k) => k.ID && Keys.some((child) => child.Parent === k.ID)
   c.main.innerHTML =
-    heading(
-      '开放 API',
-      '使用独立的访问凭据管理短网址和渠道码。',
-      '<button id="new" class="primary">创建密钥</button>',
-    ) +
-    `<section class="panel"><h2>访问密钥</h2>${c.state.Keys.map((k) => `<div class="line"><span>${esc(k.Name)}<small>${esc(k.IP || '不限 IP')} · ${fmt(k.Expires)}</small></span><b>${k.Used} / ${k.Quota || '不限'}</b><button class="danger" data-revoke="${k.ID}">撤销</button></div>`).join('') || empty('还没有密钥')}</section>
- <section class="panel"><h2>调用示例</h2><p>请求头使用 Authorization: Bearer &lt;密钥&gt;。通过 GET 查看完整项目，编辑时保留 Version 与子目标 ID。</p>
- <pre>POST ${esc(c.state.Base)}/api/projects
+    heading('开放 API', '按模块和操作授权。密钥权限始终受所属账号限制。',
+      '<button id="audit">操作记录</button><button id="new" class="primary">创建密钥</button>') +
+    `<section class="panel"><h2>访问密钥</h2>${Keys.map((k, i) =>
+      `<div class="line"><span>${esc(k.Name)}<small>${k.ID} · ${esc(k.IP || '不限 IP')} · ${fmt(k.Expires)}</small>
+      <small>${esc(modules(k).join('、') || '暂无可用模块')}${k.Parent ? ' · 上级 ' + k.Parent : ''}</small></span>
+      <b>${k.Used} / ${k.Quota || '不限'}</b><button data-edit-key="${i}">编辑权限</button>
+      <button class="danger" data-revoke="${i}">撤销</button></div>`).join('') || empty('还没有密钥')}</section>
+    <section class="panel"><h2>调用示例</h2><p>请求头使用 Authorization: Bearer &lt;密钥&gt;。以下示例需要短网址的创建权限。</p>
+    <pre>POST ${esc(c.state.Base)}/api/projects
 Content-Type: application/json
 
 {"Kind":"short","Title":"活动","Targets":[{"URL":"https://example.org"}]}</pre>
- <p>渠道码使用 channel 类型。访问时可添加 utm_source 查询参数。</p><pre>GET /api/projects
+    <p>项目列表仅包含可查看的模块。编辑时保留 ProjectID、Version 和已有目标的 ID。卡密明文需另授库存查看权限。</p>
+    <pre>GET /api/projects
 GET /api/projects/{短码}
 PUT /api/projects/{短码}
-DELETE /api/projects/{短码}</pre></section>`
-  $('#new').onclick = () =>
-    modal(
-      '创建密钥',
-      field('Name', '名称', '', 'text', 'required') +
-        field('Quota', '请求额度 · 0 不限', 0, 'number', 'min="0"') +
-        field('IP', '仅允许此 IP · 可留空') +
-        field('Expires', '到期时间', '', 'datetime-local'),
+GET /api/projects/{短码}?view=stock
+GET /api/stats
+GET /api/assets</pre></section>`
+  function edit(k = {}) {
+    const parent = Keys.find((p) => p.ID === k.Parent)
+    const grants = Grants.filter((s) => !k.Parent || (!s.startsWith('keys:') && parent?.Scopes?.includes(s)))
+    const sections = new Map()
+    for (const s of grants) {
+      const [mod, op] = s.split(':')
+      if (!sections.has(mod)) sections.set(mod, [])
+      sections.get(mod).push(toggle(s, scopeActions[op], k.Scopes?.includes(s)))
+    }
+    const d = modal(
+      k.ID ? '编辑密钥权限' : '创建密钥',
+      field('Name', '名称', k.Name, 'text', 'required maxlength="100"') +
+      field('Quota', '请求额度 · 0 不限', k.Quota || 0, 'number', 'min="0"') +
+      field('IP', '仅允许此 IP · 可留空', k.IP) +
+      field('Expires', '到期时间', iso(k.Expires), 'datetime-local') +
+      '<small>仅勾选必要操作。项目查看包含访问明细，删除项目会同时删除关联数据。密钥管理仅允许委派已有业务权限。</small>' +
+      [...sections].map(([mod, fields]) =>
+        `<fieldset><legend>${scopeModules[mod]}</legend><div class="scope-options">${fields.join('')}</div></fieldset>`,
+      ).join(''),
       async (v) => {
-        const result = await post('keys', { ...v, Expires: unix(v.Expires), Quota: +v.Quota })
+        const Scopes = grants.filter((s) => v[s])
+        if (!Scopes.length) throw Error('请至少选择一项权限')
+        if (children(k) && !confirm('保存后将撤销该密钥签发的全部子密钥，确定继续？')) throw Error('未保存，子密钥保持有效')
+        const Expires = v.Expires === iso(k.Expires) ? (k.Expires || 0) : unix(v.Expires)
+        const result = await api('keys', k.ID ? 'PUT' : 'POST', {
+          ID: k.ID, Name: v.Name, IP: v.IP, Quota: +v.Quota, Expires, Scopes,
+        })
+        if (result.Token) secret('新的 API 密钥', result.Token)
+        else toast('权限已更新')
         await c.refresh()
-        secret('新的 API 密钥', result.Token)
       },
     )
-  $$('[data-revoke]', c.main).forEach(
-    (el) =>
-      (el.onclick = async () => {
-        if (confirm('立即撤销此密钥？')) {
-          await post('keys', { ID: el.dataset.revoke })
-          c.refresh()
-        }
-      }),
-  )
+    const submit = $('[type=submit]', d)
+    const count = () => { submit.textContent = `保存（${$$('input:checked', d).length} 项）` }
+    $('form', d).onchange = count
+    count()
+  }
+  $('#new').onclick = () => edit()
+  $$('[data-edit-key]', c.main).forEach((el) => (el.onclick = () => edit(Keys[el.dataset.editKey])))
+  $$('[data-revoke]', c.main).forEach((el) => {
+    el.onclick = async () => {
+      const k = Keys[el.dataset.revoke]
+      if (confirm(children(k) ? '立即撤销此密钥及其全部子密钥？' : '立即撤销此密钥？')) {
+        await post('keys', { ID: k.ID })
+        await c.refresh()
+      }
+    }
+  })
+  $('#audit').onclick = async () => {
+    const logs = await api('audit')
+    modal('最近 100 条成功操作', logs.map((e) =>
+      `<div class="line"><span>${esc(e.Operation)} · ${esc(e.Target)}
+      <small>${fmt(e.At)} · ${esc(e.KeyID)} · ${esc(e.IP)}</small></span></div>`,
+    ).join('') || empty('暂无操作记录'))
+  }
 }
 async function members(c) {
   const { Users, Teams } = await api('manage')

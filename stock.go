@@ -96,7 +96,8 @@ func (q *request) changeStock(p Project) {
 	}
 }
 func (q *request) claim() {
-	q.login(false)
+	q.login()
+	q.need("stock:claim")
 	q.allocateCode("user:"+strconv.Itoa(q.user.ID), q.user.Name)
 }
 func (q *request) allocateCode(identity, user string) {

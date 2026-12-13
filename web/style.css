@@ -1303,3 +1303,9 @@ fieldset:only-child .down {
     transition: none !important;
   }
 }
+
+.scope-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(106px, 1fr));
+  gap: 12px;
+}

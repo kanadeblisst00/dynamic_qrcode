@@ -265,16 +265,20 @@ func (q *request) summaries(projects ...*Project) {
 	check(rs.Err())
 }
 func (q *request) list() {
-	q.login(true)
+	q.login()
 	stmt := projectSelect + "WHERE owner=$1"
 	if q.apiKey {
-		stmt += " AND kind IN ('short','channel')"
+		stmt += " AND kind=ANY($2::text[])"
 	}
 	stmt += " ORDER BY updated DESC,seq DESC"
 	if q.apiKey {
 		stmt += " FOR KEY SHARE"
 	}
-	rows := q.rows(stmt, q.user.ID)
+	args := []any{q.user.ID}
+	if q.apiKey {
+		args = append(args, q.projectKinds("read"))
+	}
+	rows := q.rows(stmt, args...)
 	projects := []*Project{}
 	for rows.Next() {
 		p := q.readProject(rows)
@@ -287,6 +291,7 @@ func (q *request) list() {
 	q.send(projects)
 }
 func (q *request) insert(p Project) Project {
+	q.need(p.Kind + ":create")
 	q.validate(&p, Project{})
 	if p.Kind == "group" && !q.user.Admin && q.user.Quota > 0 {
 		var n int
@@ -300,11 +305,15 @@ func (q *request) insert(p Project) Project {
 	return q.load(p.Slug)
 }
 func (q *request) save() {
-	q.login(true)
+	q.login()
 	var p Project
 	decode(q.r, &p)
 	if slug := q.r.PathValue("slug"); slug != "" {
 		old := q.owned(slug)
+		q.need(old.Kind + ":update")
+		if p.Disabled != old.Disabled {
+			q.need(old.Kind + ":status")
+		}
 		require(p.Kind == old.Kind && (p.Slug == "" || p.Slug == slug), "无法更改类型或短码")
 		if p.Version != old.Version || p.ProjectID != 0 && p.ProjectID != old.ProjectID {
 			fail(409, "项目已更新，请刷新后再编辑")
@@ -316,14 +325,17 @@ func (q *request) save() {
 	} else {
 		p = q.insert(p)
 	}
-	q.summaries(&p)
+	q.auditTarget = p.Slug
+	if q.permitted(p.Kind + ":read") {
+		q.summaries(&p)
+	}
 	q.send(p)
 }
 func (q *request) update(p Project) {
 	q.exec("UPDATE projects SET data=$1,updated=$2,version=version+1 WHERE slug=$3 AND owner=$4", encode(p), q.unix(), p.Slug, q.user.ID)
 }
 func (q *request) batch() {
-	q.login(true)
+	q.login()
 	var items []Project
 	decode(q.r, &items)
 	require(len(items) > 0 && len(items) <= 100, "每批可创建 1 至 100 条")
@@ -346,8 +358,9 @@ func (q *request) checkRevision(p Project) {
 	}
 }
 func (q *request) remove() {
-	q.login(true)
+	q.login()
 	p := q.owned(q.r.PathValue("slug"))
+	q.need(p.Kind + ":delete")
 	q.checkRevision(p)
 	var n int
 	check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND data->>'Merge'=$2", q.user.ID, p.Slug).Scan(&n))
@@ -356,15 +369,17 @@ func (q *request) remove() {
 	q.send(object{})
 }
 func (q *request) details() {
-	q.login(true)
+	q.login()
 	p := q.owned(q.r.PathValue("slug"))
 	q.checkRevision(p)
 	view := q.r.URL.Query().Get("view")
 	if view == "stock" {
+		q.need("stock:read")
 		require(p.Kind == "codes", "仅适用于卡密")
 		q.stockPage(p)
 		return
 	}
+	q.need(p.Kind + ":read")
 	require(view == "" || view == "visits", "无效的详情类型")
 	q.summaries(&p)
 	type Visit struct {
@@ -381,23 +396,25 @@ func (q *request) details() {
 	}
 	check(rs.Err())
 	data := object{"Project": p, "Visits": visits}
-	if p.Kind == "codes" && view == "" {
+	if p.Kind == "codes" && view == "" && !q.apiKey {
 		data["Stock"] = q.stock(p, 0, 0)
 	}
 	q.send(data)
 }
 func (q *request) action() {
-	q.login(true)
+	q.login()
 	p := q.owned(q.r.PathValue("slug"))
 	q.checkRevision(p)
 	switch q.r.PathValue("op") {
 	case "status":
+		q.need(p.Kind + ":status")
 		var in struct{ Disabled *bool }
 		decode(q.r, &in)
 		require(in.Disabled != nil, "请明确指定启停状态")
 		p.Disabled = *in.Disabled
 		q.update(p)
 	case "reset":
+		q.need(p.Kind + ":reset")
 		// An omitted target means a full reset. Explicit null must never clear data.
 		in := struct{ Target *string }{new(string)}
 		decode(q.r, &in)
@@ -414,6 +431,7 @@ func (q *request) action() {
 		}
 	case "import", "discard", "edit-code", "clear-stock":
 		require(p.Kind == "codes", "仅适用于卡密")
+		q.need("stock:" + map[string]string{"import": "import", "discard": "discard", "edit-code": "edit", "clear-stock": "clear"}[q.r.PathValue("op")])
 		q.changeStock(p)
 	default:
 		fail(404, "操作不存在")
@@ -421,7 +439,8 @@ func (q *request) action() {
 	q.send(object{})
 }
 func (q *request) stats() {
-	q.login(false)
+	q.login()
+	modules := q.projectKinds("stats")
 	type Day struct {
 		Date                    string
 		Hits, Visitors, Actions int
@@ -431,8 +450,8 @@ func (q *request) stats() {
 	for i := range days {
 		days[i].Date = q.nowTime.AddDate(0, 0, i-29).Format(time.DateOnly)
 	}
-	filter := ` FROM hits h JOIN projects p ON p.slug=h.slug WHERE p.owner=$1 AND ($2::boolean OR p.kind=ANY(string_to_array($3::text,','))) `
-	rs := q.rows("SELECT to_char(day,'YYYY-MM-DD'),count(*),count(DISTINCT ip),count(*) FILTER(WHERE action<>'')"+filter+"AND day>=$4 GROUP BY day", q.user.ID, q.user.Admin, q.user.Modules, days[0].Date)
+	filter := ` FROM hits h JOIN projects p ON p.slug=h.slug WHERE p.owner=$1 AND p.kind=ANY($2::text[]) `
+	rs := q.rows("SELECT to_char(day,'YYYY-MM-DD'),count(*),count(DISTINCT ip),count(*) FILTER(WHERE action<>'')"+filter+"AND day>=$3 GROUP BY day", q.user.ID, modules, days[0].Date)
 	for rs.Next() {
 		var d Day
 		check(rs.Scan(&d.Date, &d.Hits, &d.Visitors, &d.Actions))
@@ -443,7 +462,7 @@ func (q *request) stats() {
 		}
 	}
 	check(rs.Err())
-	rs = q.rows("SELECT hour,count(*)"+filter+"AND day=$4 GROUP BY hour", q.user.ID, q.user.Admin, q.user.Modules, days[29].Date)
+	rs = q.rows("SELECT hour,count(*)"+filter+"AND day=$3 GROUP BY hour", q.user.ID, modules, days[29].Date)
 	for rs.Next() {
 		var h, n int
 		check(rs.Scan(&h, &n))

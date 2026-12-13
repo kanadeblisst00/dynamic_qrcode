@@ -237,13 +237,16 @@ var miniPath = regexp.MustCompile(`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`)
 
 func (q *request) miniScheme() {
 	q.admin()
+	q.need("external:scheme")
 	var in struct{ Path, Query string }
 	decode(q.r, &in)
 	require(len(in.Path) <= 512 && miniPath.MatchString(in.Path), "请填写已发布的小程序页面路径，例如 pages/home/index")
 	_, err := url.ParseQuery(in.Query)
 	require(err == nil && len(in.Query) <= 1024 && !strings.ContainsAny(in.Query, "?# \t\n\r"), "请检查页面参数，参数值需进行 URL 编码")
 	q.throttle("scheme", 30)
-	q.commit()
+	if !q.apiKey {
+		q.commit()
+	}
 
 	access := q.mini.get(q.unix())
 	body := encode(object{"jump_wxa": object{"path": in.Path, "query": in.Query, "env_version": "release"}})
@@ -271,6 +274,10 @@ func (q *request) miniScheme() {
 	}
 	if result.ErrCode != 0 || !strings.HasPrefix(result.OpenLink, "weixin://dl/") || !externalURL(result.OpenLink) {
 		fail(502, "生成失败，请核对小程序权限、路径及配额")
+	}
+	if q.apiKey {
+		q.send(object{"URL": result.OpenLink})
+		return
 	}
 	reply(q.w, object{"URL": result.OpenLink})
 }

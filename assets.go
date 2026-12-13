@@ -18,7 +18,8 @@ type Asset struct {
 }
 
 func (q *request) assets() {
-	q.login(false)
+	q.login()
+	q.need("assets:read")
 	q.allow("assets")
 	items := []Asset{}
 	rs := q.rows("SELECT id,name,length(content) FROM assets WHERE owner=$1 ORDER BY seq DESC", q.user.ID)
@@ -33,7 +34,8 @@ func (q *request) assets() {
 	q.send(items)
 }
 func (q *request) upload() {
-	q.login(false)
+	q.login()
+	q.need("assets:upload")
 	q.allow("assets")
 	reader, e := q.r.MultipartReader()
 	require(e == nil, "请选择图片")
@@ -64,7 +66,8 @@ func (q *request) upload() {
 	q.send(items)
 }
 func (q *request) deleteAsset() {
-	q.login(false)
+	q.login()
+	q.need("assets:delete")
 	q.allow("assets")
 	id := q.r.PathValue("id")
 	var used bool
