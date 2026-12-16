@@ -1,6 +1,6 @@
 # 码枢（Mashu）· Go 版
 
-基于 [liKeYun_ylb](https://github.com/likeyun/liKeYun_ylb/tree/ab486636f6e1fa2fc0296d18ce369a1b6e5feed8) 重写。Go 服务内嵌中文管理端、公开落地页和 PostgreSQL 建表脚本。账号、项目、图片和统计统一保存到 PostgreSQL。所有模块随二进制发布。
+Go 服务内嵌中文管理端、公开落地页和 PostgreSQL 建表脚本。账号、项目、图片和统计统一保存到 PostgreSQL。所有模块随二进制发布。
 
 ## 启动与验证
 
@@ -194,4 +194,4 @@ export MCP_API_KEY='<你的 API 密钥>'
 
 公开项目使用 302 临时重定向以便随时切换目标。API 失败返回对应 HTTP 状态码及 `error` 文本。额度按成功提交的请求计数，0 表示不限额。
 
-保留 [原项目 MIT 许可](LICENSE-MIT)。界面使用 [Lucide 图标许可](LICENSE-Lucide) 下的部分图标。
+界面使用 [Lucide 图标许可](LICENSE-Lucide) 下的部分图标。

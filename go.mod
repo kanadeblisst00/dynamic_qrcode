@@ -1,4 +1,4 @@
-module github.com/likeyun/liKeYun_ylb
+module dynamic_qrcode
 
 go 1.25.0
 
