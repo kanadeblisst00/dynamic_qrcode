@@ -1,0 +1,55 @@
+name: 代码回归检查
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    # This runner has Docker access. Fork code must be reviewed and moved to a
+    # trusted branch before running; do not pass checkout secrets to fork PRs.
+    if: gitea.event_name != 'pull_request' || gitea.event.pull_request.head.repo.full_name == gitea.repository
+    runs-on: ubuntu-24.04-amd64
+    steps:
+      - name: 检出代码
+        env:
+          REPOSITORY_URL: ${{ gitea.server_url }}/${{ gitea.repository }}.git
+          REVISION: ${{ gitea.sha }}
+          CHECKOUT_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${CHECKOUT_TOKEN}"
+          auth_header="$(printf 'x-access-token:%s' "${CHECKOUT_TOKEN}" | base64 -w 0)"
+          git init .
+          git remote add origin "${REPOSITORY_URL}"
+          git -c "http.extraHeader=AUTHORIZATION: basic ${auth_header}" \
+            fetch --no-tags --depth=1 origin "${REVISION}"
+          git checkout --detach FETCH_HEAD
+          unset auth_header
+
+      - name: 验证脚本语法与上传器单测
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh; do bash -n "${script}"; done
+          python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: 构建 Go 镜像并运行隔离回归
+        run: |
+          set -euo pipefail
+          test "$(docker version --format '{{.Server.Arch}}')" = amd64
+          if ! docker image inspect golang:1.27.2-alpine >/dev/null 2>&1; then
+            echo "宿主机缺少基础镜像 golang:1.27.2-alpine；禁止自动下载，构建终止" >&2
+            exit 1
+          fi
+          test "$(docker image inspect --format '{{.Architecture}}' golang:1.27.2-alpine)" = amd64
+          local_image="dynamic-qrcode-test:${GITEA_RUN_ID}-${GITEA_RUN_ATTEMPT:-1}"
+          trap 'docker image rm "${local_image}" >/dev/null 2>&1 || true' EXIT
+          docker build --pull=false --platform linux/amd64 --tag "${local_image}" .
+          bash scripts/test_in_docker.sh "${local_image}"
