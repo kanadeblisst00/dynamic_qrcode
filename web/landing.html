@@ -1,32 +1,24 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{if .Error}}访问提示{{else}}{{.P.Title}}{{end}} · 引流宝</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#f4f2ed"><script src="/web/theme.js"></script>
+<title>{{if .Error}}访问提示{{else}}{{.P.Title}}{{end}} · 码枢</title>
 {{if not .Error}}<meta property="og:title" content="{{.P.Title}}"><meta property="og:description" content="{{.P.Note}}">
 <meta property="og:image" content="{{safe .Cover}}"><meta property="og:url" content="{{.P.URL}}">{{end}}
 <link rel="icon" href="/web/mark.svg"><link rel="stylesheet" href="/web/style.css"><script defer src="/web/landing.js"></script></head>
-<body class="public"><main class="paper">
+<body class="public"><main class="paper"><div class="paper-bar"></div>
 {{if .Error}}<div class="stamp">!</div><h1>{{.Error}}</h1><p>请确认链接有效，或联系发布者。</p>
 {{else}}
-<div id="landing" data-slug="{{.P.Slug}}" data-kind="{{.P.Kind}}" data-receipt="{{.Receipt}}" data-wx="{{.WX}}">
-{{if or .P.Cover (eq .P.Kind "share")}}{{if .Cover}}<img class="cover" src="{{safe .Cover}}" alt="封面">{{end}}{{end}}
-<h1>{{.P.Title}}</h1>{{if .P.Hours}}<small>{{if .Online}}在线{{else}}当前离线{{end}} · {{.P.Hours}}</small>{{end}}
+<div id="landing" data-slug="{{.P.Slug}}" data-kind="{{.P.Kind}}" data-receipt="{{.Receipt}}">
+{{if .P.Cover}}{{if .Cover}}<img class="cover" src="{{safe .Cover}}" alt="封面">{{end}}{{end}}
+<h1>{{.P.Title}}</h1>{{if .P.Hours}}<span class="status-chip {{if .Online}}online{{end}}"><i></i>{{if .Online}}当前在线{{else}}当前离线{{end}} · {{.P.Hours}}</span>{{end}}
 <p>{{.P.Note}}</p>
-<div class="{{.P.Mode}}" id="slides">{{range .Items}}
-<article data-id="{{.ID}}">
-{{if and .Image (or (ne $.P.Kind "share") $.P.Cover)}}<img class="scan" alt="{{if .Label}}{{.Label}}{{else}}推广图片{{end}}" src="{{safe .Image}}">{{end}}
-{{if .Label}}<h3>{{.Label}}</h3>{{end}}
-{{if .Body}}<p class="article-body">{{.Body}}</p>{{end}}
-{{if .Price}}<strong class="price">¥ {{.Price}}</strong> <del>{{.Original}}</del>{{end}}
-{{if .Copy}}<button class="soft" data-copy="{{.Copy}}">{{if eq $.P.Kind "shop"}}复制淘口令{{else}}复制{{end}}</button>{{end}}
-{{if or (eq $.P.Kind "group") (eq $.P.Kind "service")}}<p>长按识别或保存二维码</p>{{end}}
-{{if and (eq $.P.Kind "service") .Label (not .Copy)}}<button data-copy="{{.Label}}">复制微信号</button>{{end}}
-{{if .URL}}{{if eq $.P.Kind "frame"}}
-{{if eq $.P.FrameMode "guide"}}<div class="destination"><small>即将访问</small><b>{{host .URL}}</b><button class="link" data-copy="{{.URL}}">复制链接</button></div>
-{{else}}<iframe title="{{$.P.Title}}" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" src="{{safe .URL}}"></iframe>{{end}}{{end}}
-<a class="primary btn" href="{{safe .URL}}" rel="noopener noreferrer">{{if and (eq $.P.Kind "external") (isApp .URL)}}打开应用{{else if eq $.P.Kind "frame"}}打开原站{{else}}前往查看{{end}} <span>↗</span></a>
-{{if ne $.P.FrameMode "guide"}}<small>{{host .URL}}</small>{{end}}{{end}}</article>{{end}}</div>
-{{if eq .P.Mode "carousel"}}<div class="spread"><button id="prev">上一张</button><button id="next">下一张</button></div>{{end}}
-{{if eq .P.Kind "codes"}}<button id="claim" class="primary">领取卡密</button><p>领取前请先登录引流宝账号</p>{{end}}
-{{if or (eq .P.Kind "share") (eq .P.Kind "external")}}<button id="share">分享卡片</button>{{end}}
+{{if .P.Tabs}}<div class="tab-bar" role="tablist" aria-label="切换二维码分组">{{range $i, $it := .Items}}<button type="button" class="tab-btn{{if eq $i 0}} active{{end}}" role="tab" aria-selected="{{if eq $i 0}}true{{else}}false{{end}}" tabindex="{{if eq $i 0}}0{{else}}-1{{end}}" aria-controls="panel-{{$it.ID}}" id="tab-{{$it.ID}}" data-tab="{{$it.ID}}">{{$it.Group}}</button>{{end}}</div>{{end}}
+<div class="{{.P.Mode}}{{if .P.Tabs}} tabbed{{end}}" id="slides">{{range $i, $it := .Items}}
+<article data-id="{{$it.ID}}"{{if $.P.Tabs}} id="panel-{{$it.ID}}" role="tabpanel" aria-labelledby="tab-{{$it.ID}}"{{if ne $i 0}} hidden{{end}}{{end}}>
+{{if $it.Image}}<div class="qr-frame"><img class="scan" alt="{{if $it.Label}}{{$it.Label}}{{else if $it.Group}}{{$it.Group}}{{else}}推广图片{{end}}" src="{{safe $it.Image}}"></div>{{end}}
+{{if $it.Label}}<h3>{{$it.Label}}</h3>{{end}}
+{{if or (eq $.P.Kind "group") (eq $.P.Kind "service")}}<p class="scan-tip">长按识别或保存二维码</p>{{end}}
+{{if and (eq $.P.Kind "service") $it.Label}}<button type="button" data-copy="{{$it.Label}}">复制微信号</button>{{end}}
+{{if $it.URL}}<a class="primary btn" href="{{safe $it.URL}}" rel="noopener noreferrer">前往查看 <span>↗</span></a>
+<small>{{host $it.URL}}</small>{{end}}</article>{{end}}</div>
 </div>{{end}}
-<p id="message" role="status"></p><small>由引流宝提供服务</small></main></body></html>
+<p id="message" role="status"></p><footer class="paper-foot"><img alt="" src="/web/mark.svg"><span>由 <b>码枢</b> 提供路由服务</span></footer></main></body></html>

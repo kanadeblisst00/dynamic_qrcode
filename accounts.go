@@ -11,25 +11,28 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
 type User struct {
-	ID, Team, Quota      int
-	Name, Email, Modules string
-	Admin, Disabled      bool
-	Expires              int64
+	ID, Team, Quota, LinkQuota, MaxVisits int
+	Name, Email, Modules                  string
+	Admin, Disabled                       bool
+	Expires                               int64
 }
 type Team struct {
-	ID, Quota     int
-	Name, Modules string
-	Domains       []string
+	ID, Quota, LinkQuota, MaxVisits int
+	Name, Modules                   string
+	Domains                         []string
 }
 type Settings struct {
-	ImageBase, BuyURL string
-	Domains           []string
-	TeamDomains       map[int][]string
+	ImageBase     string
+	AllowRegister bool
+	Domains       []string
+	TeamDomains   map[int][]string
 }
 type Key struct {
 	ID, Name, IP string
@@ -39,7 +42,7 @@ type Key struct {
 	Parent       string    `json:",omitempty"`
 }
 
-var kinds = []string{"group", "service", "channel", "short", "shop", "share", "external", "frame", "collection", "codes"}
+var kinds = []string{"group", "service", "channel", "short"}
 var username = regexp.MustCompile(`^[\p{L}\p{N}_.-]{2,32}$`)
 
 func (u User) can(k string) bool { return u.Admin || slices.Contains(strings.Split(u.Modules, ","), k) }
@@ -54,7 +57,7 @@ func (q *request) setCookie(name, value string, ttl int) {
 }
 func (q *request) token(kind string, owner int, seconds int64) string {
 	t := token(32)
-	q.exec("DELETE FROM tokens WHERE expires>0 AND expires<=$1", q.unix())
+	q.exec("DELETE FROM tokens WHERE owner=$1 AND expires>0 AND expires<=$2", owner, q.unix())
 	q.exec("INSERT INTO tokens(hash,owner,kind,expires) VALUES($1,$2,$3,$4)", digest(t), owner, kind, q.unix()+seconds)
 	return t
 }
@@ -63,12 +66,12 @@ func (q *request) session(id int) {
 	q.setCookie("ylb", q.token("session", id, 86400*7), 86400*7)
 }
 
-const selectUsers = `SELECT u.id,u.name,u.email,u.team,u.admin,u.disabled,u.expires,g.modules,g.quota FROM users u JOIN teams g ON g.id=u.team `
+const selectUsers = `SELECT u.id,u.name,u.email,u.team,u.admin,u.disabled,u.expires,g.modules,g.quota,g.link_quota,g.max_visits FROM users u JOIN teams g ON g.id=u.team `
 
 type scanner interface{ Scan(...any) error }
 
 func (u *User) read(s scanner) bool {
-	return found(s.Scan(&u.ID, &u.Name, &u.Email, &u.Team, &u.Admin, &u.Disabled, &u.Expires, &u.Modules, &u.Quota))
+	return found(s.Scan(&u.ID, &u.Name, &u.Email, &u.Team, &u.Admin, &u.Disabled, &u.Expires, &u.Modules, &u.Quota, &u.LinkQuota, &u.MaxVisits))
 }
 func (q *request) identify() bool {
 	kind, t := "session", q.cookie("ylb")
@@ -115,10 +118,9 @@ func (q *request) admin() {
 func (q *request) state() {
 	var initialized bool
 	check(q.row("SELECT EXISTS(SELECT 1 FROM users)").Scan(&initialized))
-	data := object{"Ready": initialized, "BuyURL": q.settings.BuyURL, "Base": q.base, "SetupToken": os.Getenv("SETUP_TOKEN") != "", "SMTP": os.Getenv("SMTP_ADDR") != "", "WeChat": wxEnabled()}
+	data := object{"Ready": initialized, "AllowRegister": q.settings.AllowRegister, "Base": q.base, "SetupToken": os.Getenv("SETUP_TOKEN") != "", "SMTP": os.Getenv("SMTP_ADDR") != "", "GeoDB": q.geo != nil}
 	if q.r.Header.Get("Authorization") == "" && q.identify() {
 		data["User"] = q.user
-		data["CanGenerateScheme"] = q.user.Admin && os.Getenv("MINI_APP_ID") != "" && os.Getenv("MINI_SECRET") != ""
 		settings := q.settings
 		if !q.user.Admin {
 			settings.TeamDomains = nil
@@ -139,15 +141,35 @@ func (q *request) state() {
 	q.send(data)
 }
 func (q *request) throttle(s string, max int) {
+	now := q.unix()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.unix() >= q.resetAt {
-		q.attempts = map[string]int{}
-		q.resetAt = q.unix() + 300
+	if q.attempts == nil {
+		q.attempts = make(map[string]attemptEntry)
+	}
+	if len(q.attempts) >= 10000 {
+		for key, entry := range q.attempts {
+			if now >= entry.resetAt {
+				delete(q.attempts, key)
+			}
+		}
+		if len(q.attempts) >= 10000 {
+			for key := range q.attempts {
+				delete(q.attempts, key)
+				if len(q.attempts) < 8000 {
+					break
+				}
+			}
+		}
 	}
 	k := s + "|" + ipOf(q.r)
-	q.attempts[k]++
-	if q.attempts[k] > max {
+	entry := q.attempts[k]
+	if now >= entry.resetAt {
+		entry = attemptEntry{count: 0, resetAt: now + 300}
+	}
+	entry.count++
+	q.attempts[k] = entry
+	if entry.count > max {
 		fail(429, "尝试过于频繁，请稍后再试")
 	}
 }
@@ -190,10 +212,10 @@ func (q *request) auth() {
 		}
 		id = q.newUser(in.Name, in.Email, in.Password, true, false, 1, 0)
 	case "register":
+		if !q.settings.AllowRegister {
+			fail(403, "当前未开放用户注册")
+		}
 		q.throttle("register", 15)
-		res := q.exec("DELETE FROM tokens WHERE kind='invite' AND hash=$1 AND expires>$2", digest(in.Token), q.unix())
-		n, _ := res.RowsAffected()
-		require(n == 1, "邀请码无效或已过期")
 		id = q.newUser(in.Name, in.Email, in.Password, false, false, 1, 0)
 	case "login":
 		q.throttle("login", 30)
@@ -217,7 +239,7 @@ func (q *request) auth() {
 			q.exec("DELETE FROM tokens WHERE owner=$1 AND kind='reset'", id)
 			t := q.token("reset", id, 900)
 			q.commit()
-			if e := q.mail(registeredEmail, "引流宝 · 重设密码", "请在 15 分钟内打开下面的链接重设密码。\r\n"+q.base+"/#reset/"+t); e != nil {
+			if e := q.mail(registeredEmail, "码枢 · 重设密码", "请在 15 分钟内打开下面的链接重设密码。\r\n"+q.base+"/#reset/"+t); e != nil {
 				_, _ = q.db.Exec("DELETE FROM tokens WHERE hash=$1", digest(t))
 				fail(502, "邮件服务器未确认接收，请联系管理员检查 SMTP")
 			}
@@ -256,25 +278,75 @@ func (q *request) adminData() {
 	data := object{}
 	if q.permitted("users:read") {
 		users := []User{}
-		rs := q.rows(selectUsers + "ORDER BY u.id")
-		for rs.Next() {
-			var u User
-			u.read(rs)
-			users = append(users, u)
-		}
-		check(rs.Err())
+		func() {
+			rs := q.rows(selectUsers + "ORDER BY u.id")
+			defer rs.Close()
+			for rs.Next() {
+				var u User
+				u.read(rs)
+				users = append(users, u)
+			}
+			check(rs.Err())
+		}()
 		data["Users"] = users
+
+		userStats := map[string]object{}
+		for _, u := range users {
+			userStats[strconv.Itoa(u.ID)] = object{"Projects": 0, "ActiveProjects": 0, "Hits": 0, "Today": 0, "Assets": 0}
+		}
+		func() {
+			rsProj := q.rows("SELECT owner,count(*),count(*) FILTER (WHERE "+activeProjectSQL("", "$1")+") FROM projects GROUP BY owner", q.unix())
+			defer rsProj.Close()
+			for rsProj.Next() {
+				var uid, total, active int
+				check(rsProj.Scan(&uid, &total, &active))
+				if m, ok := userStats[strconv.Itoa(uid)]; ok {
+					m["Projects"] = total
+					m["ActiveProjects"] = active
+				}
+			}
+			check(rsProj.Err())
+		}()
+		func() {
+			rsHits := q.rows("SELECT p.owner,count(*),count(*) FILTER (WHERE h.day=$1) FROM hits h JOIN projects p ON p.slug=h.slug GROUP BY p.owner", q.nowTime.Format(time.DateOnly))
+			defer rsHits.Close()
+			for rsHits.Next() {
+				var uid, hits, today int
+				check(rsHits.Scan(&uid, &hits, &today))
+				if m, ok := userStats[strconv.Itoa(uid)]; ok {
+					m["Hits"] = hits
+					m["Today"] = today
+				}
+			}
+			check(rsHits.Err())
+		}()
+		func() {
+			rsAssets := q.rows("SELECT owner,count(*) FROM assets GROUP BY owner")
+			defer rsAssets.Close()
+			for rsAssets.Next() {
+				var uid, count int
+				check(rsAssets.Scan(&uid, &count))
+				if m, ok := userStats[strconv.Itoa(uid)]; ok {
+					m["Assets"] = count
+				}
+			}
+			check(rsAssets.Err())
+		}()
+		data["UserStats"] = userStats
 	}
 	if q.permitted("groups:read") {
 		teams := []Team{}
-		rs := q.rows("SELECT id,name,modules,quota FROM teams ORDER BY id")
-		for rs.Next() {
-			var t Team
-			check(rs.Scan(&t.ID, &t.Name, &t.Modules, &t.Quota))
-			t.Domains = q.settings.TeamDomains[t.ID]
-			teams = append(teams, t)
-		}
-		check(rs.Err())
+		func() {
+			rs := q.rows("SELECT id,name,modules,quota,link_quota,max_visits FROM teams ORDER BY id")
+			defer rs.Close()
+			for rs.Next() {
+				var t Team
+				check(rs.Scan(&t.ID, &t.Name, &t.Modules, &t.Quota, &t.LinkQuota, &t.MaxVisits))
+				t.Domains = q.settings.TeamDomains[t.ID]
+				teams = append(teams, t)
+			}
+			check(rs.Err())
+		}()
 		data["Teams"] = teams
 	}
 	q.send(data)
@@ -290,21 +362,22 @@ func (q *request) manage() {
 	decode(q.r, &in)
 	u, t := in.User, in.Team
 	switch q.r.PathValue("op") {
-	case "invite":
-		q.need("users:invite")
-		q.send(object{"Token": q.token("invite", q.user.ID, 7*86400)})
-		return
 	case "settings":
 		q.need("settings:write")
 		require(in.Settings != nil, "请提交系统设置")
 		s := *in.Settings
 		require(s.ImageBase == "" || origin(s.ImageBase), "图片域名只能包含协议、主机和端口")
-		require(s.BuyURL == "" || httpURL(s.BuyURL), "请填写完整的购买链接")
 		require(len(s.Domains) <= 100, "域名数量过多")
-		s.TeamDomains = q.settings.TeamDomains
-		for id, domains := range s.TeamDomains {
-			s.TeamDomains[id] = slices.DeleteFunc(domains, func(d string) bool { return !slices.Contains(s.Domains, d) })
+		dedup := make([]string, 0, len(s.Domains))
+		seenDomain := make(map[string]bool, len(s.Domains))
+		for _, d := range s.Domains {
+			require(origin(d) && len(d) < 512, "域名请填写含协议且不带路径的地址")
+			if !seenDomain[d] {
+				seenDomain[d] = true
+				dedup = append(dedup, d)
+			}
 		}
+		s.Domains = dedup
 		for _, old := range q.settings.Domains {
 			if !slices.Contains(s.Domains, old) {
 				var used bool
@@ -312,8 +385,17 @@ func (q *request) manage() {
 				require(!used, "域名仍被项目使用，请先更换项目域名")
 			}
 		}
-		for _, d := range s.Domains {
-			require(origin(d) && len(d) < 512, "域名请填写含协议且不带路径的地址")
+		if len(q.settings.TeamDomains) > 0 {
+			s.TeamDomains = make(map[int][]string, len(q.settings.TeamDomains))
+			for id, domains := range q.settings.TeamDomains {
+				filtered := make([]string, 0, len(domains))
+				for _, d := range domains {
+					if slices.Contains(s.Domains, d) {
+						filtered = append(filtered, d)
+					}
+				}
+				s.TeamDomains[id] = filtered
+			}
 		}
 		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(s))
 	case "user":
@@ -322,6 +404,7 @@ func (q *request) manage() {
 		} else {
 			q.need("users:update")
 		}
+		require(u.Expires >= 0, "到期时间无效")
 		var n int
 		check(q.row("SELECT count(*) FROM teams WHERE id=$1", u.Team).Scan(&n))
 		require(n == 1, "用户组不存在")
@@ -344,7 +427,10 @@ func (q *request) manage() {
 	case "delete-user":
 		q.need("users:delete")
 		require(u.ID != q.user.ID, "不能删除自己的账号")
-		q.exec("DELETE FROM users WHERE id=$1 AND NOT admin", u.ID)
+		res := q.exec("DELETE FROM users WHERE id=$1 AND NOT admin", u.ID)
+		if n, _ := res.RowsAffected(); n != 1 {
+			fail(404, "成员不存在或不可删除")
+		}
 	case "team":
 		if t.ID == 0 {
 			q.need("groups:create")
@@ -354,20 +440,30 @@ func (q *request) manage() {
 		for _, k := range strings.Split(t.Modules, ",") {
 			require(k == "" || slices.Contains(kinds, k) || k == "api" || k == "assets", "无效的模块权限")
 		}
-		require(t.Quota >= 0 && strings.TrimSpace(t.Name) != "", "请检查名称及额度")
+		t.Name = strings.TrimSpace(t.Name)
+		require(t.Quota >= 0 && t.LinkQuota >= 0 && t.MaxVisits >= 0 && t.Name != "" && utf8.RuneCountInString(t.Name) <= 64, "请检查名称及额度")
 		var n int
 		check(q.row("SELECT count(*) FROM teams WHERE name=$1 AND id<>$2", t.Name, t.ID).Scan(&n))
 		require(n == 0, "用户组重名")
 		if t.ID == 0 {
-			check(q.row("INSERT INTO teams(name,modules,quota) VALUES($1,$2,$3) RETURNING id", t.Name, t.Modules, t.Quota).Scan(&t.ID))
+			check(q.row("INSERT INTO teams(name,modules,quota,link_quota,max_visits) VALUES($1,$2,$3,$4,$5) RETURNING id", t.Name, t.Modules, t.Quota, t.LinkQuota, t.MaxVisits).Scan(&t.ID))
 		} else {
-			updated := q.exec("UPDATE teams SET name=$1,modules=$2,quota=$3 WHERE id=$4", t.Name, t.Modules, t.Quota, t.ID)
+			updated := q.exec("UPDATE teams SET name=$1,modules=$2,quota=$3,link_quota=$4,max_visits=$5 WHERE id=$6", t.Name, t.Modules, t.Quota, t.LinkQuota, t.MaxVisits, t.ID)
 			if n, _ := updated.RowsAffected(); n != 1 {
 				fail(404, "用户组不存在")
 			}
 		}
-		for _, d := range t.Domains {
-			require(slices.Contains(q.settings.Domains, d), "无效的授权域名")
+		if t.Domains != nil {
+			dedup := make([]string, 0, len(t.Domains))
+			seenDomain := make(map[string]bool, len(t.Domains))
+			for _, d := range t.Domains {
+				require(slices.Contains(q.settings.Domains, d), "无效的授权域名")
+				if !seenDomain[d] {
+					seenDomain[d] = true
+					dedup = append(dedup, d)
+				}
+			}
+			t.Domains = dedup
 		}
 		if q.settings.TeamDomains == nil {
 			q.settings.TeamDomains = map[int][]string{}
@@ -383,7 +479,10 @@ func (q *request) manage() {
 		var n int
 		check(q.row("SELECT count(*) FROM users WHERE team=$1", t.ID).Scan(&n))
 		require(t.ID != 1 && n == 0, "默认组或有成员的组不能删除")
-		q.exec("DELETE FROM teams WHERE id=$1", t.ID)
+		res := q.exec("DELETE FROM teams WHERE id=$1", t.ID)
+		if rows, _ := res.RowsAffected(); rows != 1 {
+			fail(404, "用户组不存在")
+		}
 		delete(q.settings.TeamDomains, t.ID)
 		q.exec("UPDATE settings SET data=$1 WHERE id=1", encode(q.settings))
 	default:
@@ -404,16 +503,36 @@ func (q *request) manage() {
 	q.send(object{})
 }
 
+func (q *request) batchDeleteUsers() {
+	q.admin()
+	q.need("users:delete")
+	var in struct{ IDs []int }
+	decode(q.r, &in)
+	ids := parseIDs(in.IDs, 100, "请选择 1 至 100 位成员")
+	require(!slices.Contains(ids, int64(q.user.ID)), "不能删除自己的账号")
+	var hasAdmin bool
+	check(q.row("SELECT EXISTS(SELECT 1 FROM users WHERE id=ANY($1::bigint[]) AND admin)", ids).Scan(&hasAdmin))
+	require(!hasAdmin, "不能删除管理员账号")
+	res := q.exec("DELETE FROM users WHERE id=ANY($1::bigint[]) AND NOT admin", ids)
+	n, _ := res.RowsAffected()
+	q.auditTarget = strconv.FormatInt(n, 10) + " users"
+	q.send(object{"Deleted": n})
+}
+
 func (q *request) account() {
 	q.login()
 	q.need("account:read")
-	var domains []string
+	domains := []string{}
 	for _, d := range q.settings.Domains {
 		if q.domainAllowed(d, q.user) {
 			domains = append(domains, d)
 		}
 	}
-	q.send(object{"User": q.user, "Domains": domains, "Scopes": q.scopes})
+	scopes := q.scopes
+	if !q.apiKey {
+		scopes = q.user.grants()
+	}
+	q.send(object{"User": q.user, "Domains": domains, "Scopes": scopes})
 }
 func (q *request) getSettings() {
 	q.admin()
@@ -492,7 +611,7 @@ func (q *request) keys() {
 	}
 	if parent != "" {
 		var raw string
-		check(q.row("SELECT array_to_string(scopes,',') FROM tokens WHERE hash=$1", parent).Scan(&raw))
+		check(q.row("SELECT COALESCE(array_to_string(scopes,','),'') FROM tokens WHERE hash=$1", parent).Scan(&raw))
 		allowed := strings.Split(raw, ",")
 		for _, s := range k.Scopes {
 			if !slices.Contains(allowed, s) {

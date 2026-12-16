@@ -15,17 +15,17 @@ import (
 )
 
 type Target struct {
-	ID, Label, URL, Image, Copy, Body, Price, Original, Device string
-	Disabled                                                   bool
-	Limit, Hits, Actions                                       int
+	ID, Label, Group, URL, Image, Device string
+	Disabled                             bool
+	Limit, Hits, Actions                 int
 }
 type Project struct {
 	Pool                                                                   []string
 	Slug, Kind, Title, Note, Mode, Audience, Fallback, Merge, Hours, Cover string
-	Domain, Entry, Landing, FrameMode                                      string
-	Disabled, Sticky, Notify, Repeat                                       bool
+	Domain, Entry, Landing                                                 string
+	Disabled, Sticky, Notify, Tabs                                         bool
 	Expires, Created, Updated                                              int64
-	Interval, Limit, Version, Hits, Today, Actions, Remaining              int
+	Limit, Version, Hits, Today, Actions                                   int
 	Targets                                                                []Target
 	Blocked                                                                []string
 	URL                                                                    string
@@ -38,17 +38,16 @@ func httpURL(s string) bool {
 	u, e := url.Parse(s)
 	return e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(s, "\\ \r\n\t") && len(s) <= 4096
 }
-func externalURL(s string) bool {
-	if httpURL(s) {
-		return true
-	}
-	u, e := url.Parse(s)
-	return e == nil && (u.Scheme == "weixin" || u.Scheme == "snssdk1128" || u.Scheme == "aweme") && u.Hostname() != "" && !strings.ContainsAny(s, "\\ \r\n\t")
-}
 
-var slugRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,48}$`)
-var mediaRE = regexp.MustCompile(`^/media/[a-f0-9]{32}$`)
-var hoursRE = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$`)
+var (
+	slugRE         = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,48}$`)
+	mediaRE        = regexp.MustCompile(`^/media/[a-f0-9]{32}$`)
+	hoursRE        = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$`)
+	reservedSlugs  = []string{"api", "web", "media", "console", "install", "event", "qr", "mcp", "healthz"}
+	validModes     = []string{"sequence", "round", "random", "device"}
+	validAudiences = []string{"", "wechat", "ios", "android", "mobile", "desktop", "qq", "douyin"}
+	validDevices   = []string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}
+)
 
 func (q *request) picture(s string, ids map[string]bool) string {
 	if s == "" {
@@ -83,35 +82,47 @@ func (q *request) domainAllowed(d string, u User) bool {
 	domains, limited := q.settings.TeamDomains[u.Team]
 	return slices.Contains(q.settings.Domains, d) && (u.Admin || !limited || slices.Contains(domains, d))
 }
+func (q *request) verifyAssets(assets map[string]bool, msg string) {
+	if len(assets) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(assets))
+	for id := range assets {
+		ids = append(ids, id)
+	}
+	var owned int
+	check(q.row("SELECT count(*) FROM assets WHERE owner=$1 AND id=ANY($2::text[])", q.user.ID, ids).Scan(&owned))
+	require(owned == len(ids), msg)
+}
 func (p Project) domains() []string { return append([]string{p.Domain, p.Entry, p.Landing}, p.Pool...) }
 func (q *request) validate(p *Project, old Project) {
-	q.allow(p.Kind)
 	require(slices.Contains(kinds, p.Kind), "项目类型无效")
+	q.allow(p.Kind)
 	p.Title = strings.TrimSpace(p.Title)
 	require(p.Title != "" && utf8.RuneCountInString(p.Title) <= 100 && len(p.Note) <= 4096, "请填写 100 字以内的标题并检查备注")
 	if p.Slug == "" {
 		p.Slug = token(4)
 	}
-	require(slugRE.MatchString(p.Slug) && !slices.Contains([]string{"api", "web", "media", "console", "install", "event", "claim", "qr"}, p.Slug), "短码需为 3 至 48 位字母、数字、下划线或连字符，且不能是保留名称")
-	if p.Kind == "frame" && p.FrameMode == "" {
-		p.FrameMode = "embed"
-	}
-	require(p.FrameMode == "" || p.Kind == "frame" && (p.FrameMode == "embed" || p.FrameMode == "guide"), "嵌入页面的展示方式无效")
+	require(slugRE.MatchString(p.Slug) && !slices.Contains(reservedSlugs, p.Slug), "短码需为 3 至 48 位字母、数字、下划线或连字符，且不能是保留名称")
 	if p.Mode == "" {
 		p.Mode = "sequence"
 	}
-	if p.Mode == "list" || p.Mode == "carousel" {
-		require((p.Kind == "shop" || p.Kind == "collection") && !p.Sticky, "此项目不支持多目标同时展示")
-	}
-	require(slices.Contains([]string{"sequence", "round", "random", "device", "carousel", "list"}, p.Mode), "分配模式无效")
-	require(slices.Contains([]string{"", "wechat", "ios", "android", "mobile", "desktop", "qq", "douyin"}, p.Audience), "访问限制无效")
+	require(slices.Contains(validModes, p.Mode), "分配模式无效")
+	require(!p.Tabs || p.Kind == "group" || p.Kind == "service", "仅群活码和客服码支持分组标签页")
+	require(slices.Contains(validAudiences, p.Audience), "访问限制无效")
 	require(p.Hours == "" || hoursRE.MatchString(p.Hours), "请使用 09:00-18:00 格式")
 	require(len(p.Pool) == 0 || p.Kind == "short" && len(p.Pool) <= 50 && p.Landing == "", "轮询落地域名时请留空固定落地域名")
 	for _, domain := range p.domains() {
 		require(q.domainAllowed(domain, q.user), "请选择已配置的域名")
 	}
 	require(p.Fallback == "" || httpURL(p.Fallback), "备用链接无效")
-	require(p.Limit >= 0 && p.Interval >= 0 && p.Interval <= 31536000 && p.Expires >= 0, "上限或间隔无效")
+	require(p.Limit >= 0 && p.Expires >= 0, "上限或到期时间无效")
+	if !q.user.Admin && q.user.MaxVisits > 0 {
+		if p.Limit == 0 {
+			p.Limit = q.user.MaxVisits
+		}
+		require(p.Limit <= q.user.MaxVisits, "总访问上限不能超过用户组限制")
+	}
 	if p.Merge != "" {
 		require(p.Kind == "group" && p.Slug != p.Merge, "仅群活码支持并流到其他群")
 		dst := q.owned(p.Merge)
@@ -126,10 +137,21 @@ func (q *request) validate(p *Project, old Project) {
 	assets := make(map[string]bool)
 	p.Cover = q.picture(p.Cover, assets)
 	require(len(p.Targets) <= 100 && len(p.Blocked) <= 1000, "目标或黑名单数量超出限制")
-	for _, ip := range p.Blocked {
-		require(net.ParseIP(ip) != nil || p.Kind == "codes" && username.MatchString(ip), "黑名单格式错误")
+	if len(p.Blocked) > 0 {
+		blocked := make([]string, 0, len(p.Blocked))
+		seenIP := make(map[string]bool, len(p.Blocked))
+		for _, rawIP := range p.Blocked {
+			ip := net.ParseIP(rawIP)
+			require(ip != nil, "黑名单格式错误")
+			canon := ip.String()
+			if !seenIP[canon] {
+				seenIP[canon] = true
+				blocked = append(blocked, canon)
+			}
+		}
+		p.Blocked = blocked
 	}
-	require(len(p.Targets) > 0 || p.Kind == "codes" || p.Merge != "", "请添加至少一个目标")
+	require(len(p.Targets) > 0 || p.Merge != "", "请添加至少一个目标")
 	seen := map[string]bool{}
 	for i := range p.Targets {
 		t := &p.Targets[i]
@@ -140,10 +162,14 @@ func (q *request) validate(p *Project, old Project) {
 			t.ID = token(8)
 		}
 		seen[t.ID] = true
-		require(t.Body == "" || p.Kind == "collection" && len(t.Body) <= 8192, "请检查图文正文长度与项目类型")
-		require(t.Limit >= 0 && len(t.Label) <= 500 && len(t.Copy) <= 8192 && len(t.Price) <= 60 && len(t.Original) <= 60, "请检查目标内容及阈值")
-		require(slices.Contains([]string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}, t.Device), "设备类型无效")
-		require(t.URL == "" || httpURL(t.URL) || p.Kind == "external" && externalURL(t.URL), "请填写有效的目标链接")
+		t.Group = strings.TrimSpace(t.Group)
+		require(utf8.RuneCountInString(t.Group) <= 40, "分组名称不能超过 40 字")
+		if p.Tabs {
+			require(t.Group != "", "开启分组标签页后，请为每个目标填写分组名称")
+		}
+		require(t.Limit >= 0 && len(t.Label) <= 500, "请检查目标内容及阈值")
+		require(slices.Contains(validDevices, t.Device), "设备类型无效")
+		require(t.URL == "" || httpURL(t.URL), "请填写有效的目标链接")
 		switch p.Kind {
 		case "group", "service":
 			require(t.Image != "" || t.URL != "", "请提供二维码图片或链接")
@@ -151,30 +177,14 @@ func (q *request) validate(p *Project, old Project) {
 				_, err := qrcode.New(t.URL, qrcode.Medium)
 				require(err == nil, "链接过长，无法生成二维码")
 			}
-		case "shop":
-			require(t.Copy != "" || t.URL != "", "请填写淘口令或商品链接")
-		case "collection":
-			require(t.Image != "" || t.URL != "" || strings.TrimSpace(t.Body) != "" || t.Copy != "", "请填写图文内容、复制内容或链接")
-		case "external":
-			require(t.Image != "" || t.URL != "", "请填写图片或跳转地址")
-		case "codes":
-			fail(400, "请通过库存管理导入卡密")
 		default:
 			require(t.URL != "", "请提供目标链接")
 		}
 		t.Hits, t.Actions = 0, 0
 	}
-	if len(assets) > 0 {
-		ids := make([]string, 0, len(assets))
-		for id := range assets {
-			ids = append(ids, id)
-		}
-		var owned int
-		check(q.row("SELECT count(*) FROM assets WHERE owner=$1 AND id=ANY($2::text[])", q.user.ID, ids).Scan(&owned))
-		require(owned == len(ids), "素材不存在或无权使用")
-	}
+	q.verifyAssets(assets, "素材不存在或无权使用")
 	p.Owner = q.user.ID
-	p.Hits, p.Today, p.Actions, p.Remaining = 0, 0, 0, 0
+	p.Hits, p.Today, p.Actions = 0, 0, 0
 	p.URL = ""
 	p.ProjectID = 0
 	require(len(encode(p)) <= 256<<10, "项目内容过长，请减少目标或缩短文案")
@@ -231,28 +241,25 @@ func (q *request) summaries(projects ...*Project) {
 	slugs := make([]string, len(projects))
 	for i := range projects {
 		p := projects[i]
-		p.Hits, p.Today, p.Actions, p.Remaining = 0, 0, 0, 0
+		p.Hits, p.Today, p.Actions = 0, 0, 0
 		bySlug[p.Slug] = p
 		slugs[i] = p.Slug
 	}
-	rs := q.rows(`SELECT slug, '', count(*), count(*) FILTER (WHERE day=$2), count(*) FILTER (WHERE action<>''), 0
+	rs := q.rows(`SELECT slug, '', count(*), count(*) FILTER (WHERE day=$2), count(*) FILTER (WHERE action<>'')
 		FROM hits WHERE slug=ANY($1::text[]) GROUP BY slug
 		UNION ALL
-		SELECT e.slug, e.target, count(*), 0, count(*) FILTER (WHERE h.action<>'' AND h.target=e.target), 0
-		FROM exposures e JOIN hits h USING(receipt) WHERE e.slug=ANY($1) GROUP BY e.slug,e.target
-		UNION ALL
-		SELECT slug, '', 0, 0, 0, count(*) FROM stock WHERE slug=ANY($1) AND claimant IS NULL GROUP BY slug`, slugs, q.nowTime.Format(time.DateOnly))
+		SELECT e.slug, e.target, count(*), 0, count(*) FILTER (WHERE h.action<>'' AND h.target=e.target)
+		FROM exposures e JOIN hits h USING(receipt) WHERE e.slug=ANY($1::text[]) GROUP BY e.slug,e.target`, slugs, q.nowTime.Format(time.DateOnly))
 	defer rs.Close()
 	for rs.Next() {
 		var slug, target string
-		var hits, today, actions, remaining int
-		check(rs.Scan(&slug, &target, &hits, &today, &actions, &remaining))
+		var hits, today, actions int
+		check(rs.Scan(&slug, &target, &hits, &today, &actions))
 		p := bySlug[slug]
 		if target == "" {
 			p.Hits += hits
 			p.Today += today
 			p.Actions += actions
-			p.Remaining += remaining
 			continue
 		}
 		for i := range p.Targets {
@@ -278,21 +285,30 @@ func (q *request) list() {
 	if q.apiKey {
 		args = append(args, q.projectKinds("read"))
 	}
-	rows := q.rows(stmt, args...)
 	projects := []*Project{}
-	for rows.Next() {
-		p := q.readProject(rows)
-		if q.user.can(p.Kind) {
-			projects = append(projects, &p)
+	func() {
+		rows := q.rows(stmt, args...)
+		defer rows.Close()
+		for rows.Next() {
+			p := q.readProject(rows)
+			if q.user.can(p.Kind) {
+				projects = append(projects, &p)
+			}
 		}
-	}
-	check(rows.Err())
+		check(rows.Err())
+	}()
 	q.summaries(projects...)
 	q.send(projects)
 }
 func (q *request) insert(p Project) Project {
+	require(slices.Contains(kinds, p.Kind), "项目类型无效")
 	q.need(p.Kind + ":create")
 	q.validate(&p, Project{})
+	if !q.user.Admin && q.user.LinkQuota > 0 {
+		var total int
+		check(q.row("SELECT count(*) FROM projects WHERE owner=$1", q.user.ID).Scan(&total))
+		require(total < q.user.LinkQuota, "创建链接数量已达上限")
+	}
 	if p.Kind == "group" && !q.user.Admin && q.user.Quota > 0 {
 		var n int
 		check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND kind='group'", q.user.ID).Scan(&n))
@@ -336,6 +352,8 @@ func (q *request) update(p Project) {
 }
 func (q *request) batch() {
 	q.login()
+	q.allow("short")
+	q.need("short:create")
 	var items []Project
 	decode(q.r, &items)
 	require(len(items) > 0 && len(items) <= 100, "每批可创建 1 至 100 条")
@@ -343,6 +361,7 @@ func (q *request) batch() {
 		require(p.Kind == "short", "仅支持批量创建短网址")
 		items[i] = q.insert(p)
 	}
+	q.auditTarget = strconv.Itoa(len(items)) + " short"
 	q.send(items)
 }
 
@@ -365,47 +384,44 @@ func (q *request) remove() {
 	var n int
 	check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND data->>'Merge'=$2", q.user.ID, p.Slug).Scan(&n))
 	require(n == 0, "请先解除其他群活码对本项目的并流")
-	q.exec("DELETE FROM projects WHERE slug=$1", p.Slug)
+	q.exec("DELETE FROM projects WHERE slug=$1 AND owner=$2", p.Slug, q.user.ID)
 	q.send(object{})
 }
 func (q *request) details() {
 	q.login()
 	p := q.owned(q.r.PathValue("slug"))
+	q.need(p.Kind + ":read")
 	q.checkRevision(p)
 	view := q.r.URL.Query().Get("view")
-	if view == "stock" {
-		q.need("stock:read")
-		require(p.Kind == "codes", "仅适用于卡密")
-		q.stockPage(p)
-		return
-	}
-	q.need(p.Kind + ":read")
 	require(view == "" || view == "visits", "无效的详情类型")
 	q.summaries(&p)
 	type Visit struct {
-		IP, Device, App, Campaign, Target string
-		Count                             int
-		Last                              int64
+		IP, Province, City, Device, App, Campaign, Target string
+		Count                                             int
+		Last                                              int64
 	}
 	visits := []Visit{}
-	rs := q.rows(`SELECT ip,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=$1 GROUP BY ip,device,app,campaign,target ORDER BY max(at) DESC,max(id) DESC LIMIT 500`, p.Slug)
+	rs := q.rows(`SELECT ip,province,city,device,app,campaign,target,count(*),max(at) FROM hits WHERE slug=$1 GROUP BY ip,province,city,device,app,campaign,target ORDER BY max(at) DESC,max(id) DESC LIMIT 500`, p.Slug)
+	defer rs.Close()
 	for rs.Next() {
 		var v Visit
-		check(rs.Scan(&v.IP, &v.Device, &v.App, &v.Campaign, &v.Target, &v.Count, &v.Last))
+		check(rs.Scan(&v.IP, &v.Province, &v.City, &v.Device, &v.App, &v.Campaign, &v.Target, &v.Count, &v.Last))
 		visits = append(visits, v)
 	}
 	check(rs.Err())
 	data := object{"Project": p, "Visits": visits}
-	if p.Kind == "codes" && view == "" && !q.apiKey {
-		data["Stock"] = q.stock(p, 0, 0)
-	}
 	q.send(data)
 }
 func (q *request) action() {
 	q.login()
+	op := q.r.PathValue("op")
+	if op != "status" && op != "reset" {
+		fail(404, "操作不存在")
+	}
 	p := q.owned(q.r.PathValue("slug"))
+	q.need(p.Kind + ":" + op)
 	q.checkRevision(p)
-	switch q.r.PathValue("op") {
+	switch op {
 	case "status":
 		q.need(p.Kind + ":status")
 		var in struct{ Disabled *bool }
@@ -427,47 +443,41 @@ func (q *request) action() {
 		} else {
 			require(slices.ContainsFunc(p.Targets, func(t Target) bool { return t.ID == target }), "目标不存在")
 			q.exec("DELETE FROM exposures WHERE slug=$1 AND target=$2", p.Slug, target)
-			q.exec("DELETE FROM sticky WHERE slug=$1 AND target=$2", p.Slug, target)
+			q.exec("UPDATE sticky SET target=array_to_string(array_remove(string_to_array(target,','),$2),',') WHERE slug=$1 AND $2=ANY(string_to_array(target,','))", p.Slug, target)
+			q.exec("DELETE FROM sticky WHERE slug=$1 AND target=''", p.Slug)
 		}
-	case "import", "discard", "edit-code", "clear-stock":
-		require(p.Kind == "codes", "仅适用于卡密")
-		q.need("stock:" + map[string]string{"import": "import", "discard": "discard", "edit-code": "edit", "clear-stock": "clear"}[q.r.PathValue("op")])
-		q.changeStock(p)
 	default:
 		fail(404, "操作不存在")
 	}
 	q.send(object{})
 }
-func (q *request) stats() {
+
+func (q *request) batchDeleteProjects() {
 	q.login()
-	modules := q.projectKinds("stats")
-	type Day struct {
-		Date                    string
-		Hits, Visitors, Actions int
-	}
-	days := make([]Day, 30)
-	hours := [24]int{}
-	for i := range days {
-		days[i].Date = q.nowTime.AddDate(0, 0, i-29).Format(time.DateOnly)
-	}
-	filter := ` FROM hits h JOIN projects p ON p.slug=h.slug WHERE p.owner=$1 AND p.kind=ANY($2::text[]) `
-	rs := q.rows("SELECT to_char(day,'YYYY-MM-DD'),count(*),count(DISTINCT ip),count(*) FILTER(WHERE action<>'')"+filter+"AND day>=$3 GROUP BY day", q.user.ID, modules, days[0].Date)
-	for rs.Next() {
-		var d Day
-		check(rs.Scan(&d.Date, &d.Hits, &d.Visitors, &d.Actions))
-		for i := range days {
-			if days[i].Date == d.Date {
-				days[i] = d
-			}
+	var in struct{ Slugs []string }
+	decode(q.r, &in)
+	slugs := parseUniqueStrings(in.Slugs, 100, "短码不能为空", "请选择 1 至 100 个项目")
+	var foundKinds []string
+	func() {
+		rs := q.rows("SELECT slug,kind FROM projects WHERE owner=$1 AND slug=ANY($2::text[]) FOR NO KEY UPDATE", q.user.ID, slugs)
+		defer rs.Close()
+		for rs.Next() {
+			var slug, kind string
+			check(rs.Scan(&slug, &kind))
+			foundKinds = append(foundKinds, kind)
 		}
+		check(rs.Err())
+	}()
+	require(len(foundKinds) == len(slugs), "部分项目不存在或无权操作")
+	for _, kind := range foundKinds {
+		q.allow(kind)
+		q.need(kind + ":delete")
 	}
-	check(rs.Err())
-	rs = q.rows("SELECT hour,count(*)"+filter+"AND day=$3 GROUP BY hour", q.user.ID, modules, days[29].Date)
-	for rs.Next() {
-		var h, n int
-		check(rs.Scan(&h, &n))
-		hours[h] = n
-	}
-	check(rs.Err())
-	q.send(object{"Days": days, "Hours": hours})
+	var merged int
+	check(q.row("SELECT count(*) FROM projects WHERE owner=$1 AND data->>'Merge'=ANY($2::text[]) AND NOT (slug=ANY($2::text[]))", q.user.ID, slugs).Scan(&merged))
+	require(merged == 0, "请先解除其他群活码对所选项目的并流")
+	res := q.exec("DELETE FROM projects WHERE owner=$1 AND slug=ANY($2::text[])", q.user.ID, slugs)
+	n, _ := res.RowsAffected()
+	q.auditTarget = strconv.FormatInt(n, 10) + " projects"
+	q.send(object{"Deleted": n})
 }

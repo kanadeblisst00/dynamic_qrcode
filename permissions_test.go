@@ -21,9 +21,6 @@ func TestProjectScopeMatrix(t *testing.T) {
 			owner.t = t
 			creator := owner.scoped(kind + ":create")
 			p := sample(kind)
-			if kind == "codes" {
-				p.Targets = nil
-			}
 			p = creator.create(p)
 			path := "/api/projects/" + p.Slug
 			creator.call("GET", path, nil, 403)
@@ -51,23 +48,9 @@ func TestProjectScopeMatrix(t *testing.T) {
 	}
 }
 
-func TestScopedStockAndStats(t *testing.T) {
+func TestScopedStats(t *testing.T) {
 	f := setup(t)
-	p := f.create(Project{Kind: "codes", Title: "stock"})
-	path := "/api/projects/" + p.Slug
-	writer := f.scoped("stock:import")
-	writer.call("POST", path+"/import", object{"CSV": "private-code"}, 200)
-	writer.call("POST", path+"/clear-stock", object{}, 403)
-	reader := f.scoped("codes:read")
-	if strings.Contains(reader.call("GET", path, nil, 200).Body.String(), "private-code") {
-		t.Fatal("stock leaked")
-	}
-	reader.call("GET", path+"?view=stock", nil, 403)
-	inventory := f.scoped("stock:read")
-	if !strings.Contains(inventory.call("GET", path+"?view=stock", nil, 200).Body.String(), "private-code") {
-		t.Fatal("stock missing")
-	}
-	inventory.call("GET", path, nil, 403)
+	reader := f.scoped("short:read")
 	for _, k := range []string{"short", "channel"} {
 		p := f.create(sample(k))
 		f.call("GET", "/s/"+p.Slug, nil, 302)
@@ -121,8 +104,6 @@ func TestScopedAdministration(t *testing.T) {
 	a.call("DELETE", "/api/assets/anything", nil, 403)
 	a.call("GET", "/api/settings", nil, 200)
 	a.call("POST", "/api/manage/settings", object{"Settings": Settings{}}, 403)
-	a.call("POST", "/api/manage/invite", object{}, 403)
-	a.call("POST", "/api/external/scheme", object{}, 403)
 	a.call("POST", "/api/auth/password", object{}, 403)
 	key := m.scoped("group:read", "short:read", "assets:read")
 	f.call("POST", "/api/manage/team", object{"Team": Team{ID: 1, Name: "reduced", Modules: "api,short"}}, 200)
@@ -135,6 +116,9 @@ func TestLegacyKeyAndInvalidGrants(t *testing.T) {
 	f := setup(t)
 	for _, scopes := range []any{nil, []string{}, []string{"short:read", "short:read"}} {
 		f.call("POST", "/api/keys", object{"Name": "invalid", "Scopes": scopes}, 400)
+	}
+	for _, scope := range []string{"users:invite", "stock:read", "codes:read", "external:scheme", "shop:read", "invites:read", "announcements:read", "support:read"} {
+		f.call("POST", "/api/keys", object{"Name": "removed-" + scope, "Scopes": []string{scope}}, 403)
 	}
 	legacy := *f
 	legacy.auth = nil
@@ -154,7 +138,7 @@ func TestLegacyKeyAndInvalidGrants(t *testing.T) {
 
 func TestPrivilegedKeyLifecycle(t *testing.T) {
 	f := setup(t)
-	a := f.scoped("users:create", "groups:create", "users:delete", "groups:delete", "users:invite", "settings:write", "settings:read", "account:read", "account:password")
+	a := f.scoped("users:create", "groups:create", "users:delete", "groups:delete", "settings:write", "settings:read", "account:read", "account:password")
 	id := func(path string, body object) int {
 		return parsed[struct{ ID int }](t, a.call("POST", "/api/manage/"+path, body, 200)).ID
 	}
@@ -167,7 +151,6 @@ func TestPrivilegedKeyLifecycle(t *testing.T) {
 	a.call("POST", "/api/manage/user", object{"User": u}, 403)
 	id("delete-user", object{"User": u})
 	id("delete-team", object{"Team": Team{ID: team}})
-	a.call("POST", "/api/manage/invite", object{}, 200)
 	a.call("POST", "/api/manage/settings", object{"Settings": Settings{Domains: []string{"https://test.example.org"}}}, 200)
 	a.call("GET", "/api/account", nil, 200)
 	a.call("POST", "/api/auth/password", object{"Current": "wrong", "Password": pass}, 400)

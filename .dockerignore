@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+.DS_Store
+artifacts/
+data/
+ylb
+liKeYun_ylb
+*.db
+*.db-*
+*.test
+*_test.go
+README.md
+Dockerfile
+.dockerignore

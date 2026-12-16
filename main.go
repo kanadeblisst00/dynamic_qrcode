@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,8 +18,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,16 +35,19 @@ import (
 //go:embed web/* schema.sql
 var files embed.FS
 
+type attemptEntry struct {
+	count   int
+	resetAt int64
+}
+
 type app struct {
 	db       *sql.DB
 	base     string
 	now      func() time.Time
 	mail     func(string, string, string) error
-	wx       wechat
-	mini     miniAccess
+	geo      *geoDB
 	mu       sync.Mutex
-	attempts map[string]int
-	resetAt  int64
+	attempts map[string]attemptEntry
 }
 type object map[string]any
 type problem struct {
@@ -61,7 +67,7 @@ func check(err error) {
 		if errors.As(err, &dbErr) {
 			switch dbErr.Code {
 			case "23505":
-				fail(409, "记录已存在，请检查名称、邮箱或卡密")
+				fail(409, "记录已存在，请检查名称或邮箱")
 			case "23503", "40001", "40P01":
 				fail(409, "关联数据已变动，请刷新后重试")
 			case "22021", "22P02", "22003", "23514":
@@ -89,9 +95,20 @@ func reply(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(v)
 }
+func trustedProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	proxy := os.Getenv("TRUSTED_PROXY")
+	if proxy == "" {
+		return false
+	}
+	h, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return h == proxy
+}
 func ipOf(r *http.Request) string {
 	h, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if proxy := os.Getenv("TRUSTED_PROXY"); proxy != "" && h == proxy {
+	if trustedProxy(r) {
 		if ip := net.ParseIP(r.Header.Get("X-Real-IP")); ip != nil {
 			return ip.String()
 		}
@@ -100,6 +117,36 @@ func ipOf(r *http.Request) string {
 		return ip.String()
 	}
 	return h
+}
+func parseIDs(raw []int, max int, msg string) []int64 {
+	seen := make(map[int]bool, len(raw))
+	ids := make([]int64, 0, len(raw))
+	for _, id := range raw {
+		require(id > 0, "编号无效")
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, int64(id))
+		}
+	}
+	require(len(ids) > 0 && len(ids) <= max, msg)
+	return ids
+}
+func parseUniqueStrings(raw []string, max int, emptyMsg, countMsg string) []string {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		require(s != "", emptyMsg)
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	require(len(out) > 0 && len(out) <= max, countMsg)
+	return out
+}
+func activeProjectSQL(alias, param string) string {
+	return fmt.Sprintf("NOT COALESCE((%sdata->>'Disabled')::boolean,false) AND (COALESCE((%sdata->>'Expires')::bigint,0)=0 OR (%sdata->>'Expires')::bigint>%s)", alias, alias, alias, param)
 }
 func isLocalURL(u *url.URL) bool {
 	return u != nil && (strings.EqualFold(u.Hostname(), "localhost") || net.ParseIP(u.Hostname()).IsLoopback())
@@ -142,7 +189,7 @@ func openApp(databaseURL, base string) (*app, error) {
 		return nil, errors.New("PostgreSQL 连接失败，请检查数据库地址、认证和网络")
 	}
 	loc, _ := time.LoadLocation("Asia/Shanghai")
-	return &app{db: db, base: base, now: func() time.Time { return time.Now().In(loc) }, mail: sendMail}, nil
+	return &app{db: db, base: base, now: func() time.Time { return time.Now().In(loc) }, mail: sendMail, geo: loadGeoDB()}, nil
 }
 
 // Serialize first-time schema creation across instances without locking normal requests.
@@ -164,7 +211,14 @@ func initialize(ctx context.Context, db *sql.DB) error {
 	}
 	return tx.Commit()
 }
+
+type mcpAuditKey struct{}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		runMCPCommand(os.Args[2:])
+		return
+	}
 	addr := env("ADDR", "127.0.0.1:8080")
 	a, err := openApp(os.Getenv("DATABASE_URL"), env("PUBLIC_URL", "http://"+addr))
 	if err != nil {
@@ -172,7 +226,16 @@ func main() {
 	}
 	defer a.db.Close()
 	server := http.Server{Addr: addr, Handler: a.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 90 * time.Second}
-	log.Printf("引流宝 %s", a.base)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go a.startCleanupLoop(ctx)
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutCtx)
+	}()
+	log.Printf("码枢 %s", a.base)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
@@ -217,21 +280,25 @@ func found(e error) bool {
 func (q *request) begin() {
 	var e error
 	var opts *sql.TxOptions
+	publicBinary := q.r.Method == "GET" && (strings.HasPrefix(q.r.URL.Path, "/media/") || strings.HasPrefix(q.r.URL.Path, "/qr/"))
 	// Keep project data, statistics and stock in one snapshot across console reads.
 	// Bearer requests also write quota counters and need read-committed locking.
-	if q.r.Method == "GET" && strings.HasPrefix(q.r.URL.Path, "/api/") && q.r.Header.Get("Authorization") == "" {
+	if publicBinary || q.r.Method == "GET" && strings.HasPrefix(q.r.URL.Path, "/api/") && q.r.Header.Get("Authorization") == "" {
 		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	}
 	q.tx, e = q.db.BeginTx(q.r.Context(), opts)
 	check(e)
+	if publicBinary {
+		return
+	}
 	var raw string
 	stmt := "SELECT data FROM settings WHERE id=1"
 	// Configuration changes and the first administrator are serialized. Project
 	// edits retain their domain authorization until the transaction finishes.
 	switch {
-	case strings.HasPrefix(q.r.URL.Path, "/api/manage/") || q.r.URL.Path == "/api/auth/setup":
+	case q.r.Method != "GET" && (strings.HasPrefix(q.r.URL.Path, "/api/manage/") || q.r.URL.Path == "/api/auth/setup"):
 		stmt += " FOR UPDATE"
-	case q.r.Method != "GET" && (strings.HasPrefix(q.r.URL.Path, "/api/projects") || q.r.URL.Path == "/api/batch"):
+	case q.r.Method != "GET" && (strings.HasPrefix(q.r.URL.Path, "/api/projects") || strings.HasPrefix(q.r.URL.Path, "/api/assets") || q.r.URL.Path == "/api/batch" || q.r.URL.Path == "/api/auth/register"):
 		stmt += " FOR SHARE"
 	}
 	check(q.row(stmt).Scan(&raw))
@@ -248,11 +315,11 @@ func (q *request) commit() {
 			target = q.r.PathValue("slug") + q.r.PathValue("id")
 		}
 		op := strings.Replace(q.r.Pattern, "{op}", q.r.PathValue("op"), 1)
-		if q.r.Pattern == "GET /api/projects/{slug}" && q.r.URL.Query().Get("view") == "stock" {
-			op += "?view=stock"
-		}
 		if q.r.Pattern == "POST /api/keys" && q.auditAction != "" {
 			op += " " + q.auditAction
+		}
+		if mcpOp, ok := q.r.Context().Value(mcpAuditKey{}).(string); ok && mcpOp != "" {
+			op = "MCP " + mcpOp
 		}
 		q.exec("INSERT INTO api_audit(owner,key_id,at,ip,operation,target) VALUES($1,$2,$3,$4,$5,$6)", q.user.ID, id, q.unix(), ipOf(q.r), op, target)
 	}
@@ -267,8 +334,14 @@ func (q *request) close() {
 func (q *request) send(data any) { q.commit(); reply(q.w, data) }
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /web/", http.FileServerFS(files))
+	webFS := http.FileServerFS(files)
+	mux.HandleFunc("GET /web/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		webFS.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
 		http.ServeFileFS(w, r, files, "web/mark.svg")
 	})
 	for _, path := range []string{"/{$}", "/console/", "/install/"} {
@@ -310,6 +383,9 @@ func (a *app) routes() http.Handler {
 	handle("POST /api/auth/{op}", (*request).auth)
 	handle("POST /api/manage/{op}", (*request).manage)
 	handle("GET /api/manage", (*request).adminData)
+	handle("GET /api/manage/user/{id}", (*request).inspectUser)
+	handle("POST /api/manage/users/batch-delete", (*request).batchDeleteUsers)
+	handle("POST /api/manage/projects/batch-delete", (*request).adminBatchDeleteProjects)
 	handle("POST /api/keys", (*request).keys)
 	handle("PUT /api/keys", (*request).keys)
 	handle("GET /api/keys", (*request).listKeys)
@@ -318,14 +394,17 @@ func (a *app) routes() http.Handler {
 	handle("GET /api/settings", (*request).getSettings)
 	handle("GET /api/projects", (*request).list)
 	handle("POST /api/projects", (*request).save)
+	handle("POST /api/projects/batch-delete", (*request).batchDeleteProjects)
 	handle("POST /api/batch", (*request).batch)
 	handle("GET /api/projects/{slug}", (*request).details)
 	handle("PUT /api/projects/{slug}", (*request).save)
 	handle("DELETE /api/projects/{slug}", (*request).remove)
 	handle("POST /api/projects/{slug}/{op}", (*request).action)
 	handle("GET /api/stats", (*request).stats)
+	handle("GET /api/visits", (*request).visits)
 	handle("GET /api/assets", (*request).assets)
 	handle("POST /api/assets", (*request).upload)
+	handle("POST /api/assets/batch-delete", (*request).batchDeleteAssets)
 	handle("DELETE /api/assets/{id}", (*request).deleteAsset)
 	handle("GET /media/{id}", (*request).media)
 	handle("GET /qr/{slug}", (*request).qr)
@@ -333,17 +412,151 @@ func (a *app) routes() http.Handler {
 	handle("GET /{slug}", (*request).visit)
 	handle("GET /s/{$}", (*request).visit)
 	handle("POST /event/{receipt}", (*request).event)
-	handle("POST /claim/{slug}", (*request).claim)
-	handle("POST /api/external/scheme", (*request).miniScheme)
-	handle("POST /api/mini/{slug}", (*request).miniClaim)
-	handle("GET /api/wx/{slug}", (*request).signature)
-	protected := http.NewCrossOriginProtection().Handler(mux)
+	internal := a.wrapRecovery(mux)
+	mcpHandler := a.mcpHTTPHandler(internal)
+	mux.HandleFunc("GET /mcp", mcpHandler)
+	mux.HandleFunc("POST /mcp", mcpHandler)
+	mux.HandleFunc("DELETE /mcp", mcpHandler)
+	cop := http.NewCrossOriginProtection()
+	cop.AddInsecureBypassPattern("/mcp")
+	return a.wrapRecovery(compressHandler(cop.Handler(mux)))
+}
+
+func (a *app) startCleanupLoop(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if a == nil || a.db == nil {
+				continue
+			}
+			nowUnix := a.now().Unix()
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, err := a.db.ExecContext(cctx, "DELETE FROM tokens WHERE expires>0 AND expires<=$1", nowUnix); err != nil {
+				log.Printf("cleanup tokens failed: %v", err)
+			}
+			if _, err := a.db.ExecContext(cctx, "DELETE FROM sticky WHERE expires<=$1", nowUnix); err != nil {
+				log.Printf("cleanup sticky failed: %v", err)
+			}
+			cancel()
+		}
+	}
+}
+
+func (a *app) healthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if a != nil && a.db != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := a.db.PingContext(ctx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(object{"status": "unavailable"})
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(object{"status": "ok"})
+}
+
+var gzipPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	decided     bool
+	shouldGzip  bool
+	wroteHeader bool
+}
+
+func compressibleContentType(ct string) bool {
+	ct = strings.ToLower(ct)
+	return strings.HasPrefix(ct, "text/") ||
+		strings.Contains(ct, "application/json") ||
+		strings.Contains(ct, "application/javascript") ||
+		strings.Contains(ct, "image/svg+xml")
+}
+
+func (w *gzipResponseWriter) decide(status int) {
+	if w.decided {
+		return
+	}
+	w.decided = true
+	if status == http.StatusNoContent || status == http.StatusNotModified || w.Header().Get("Content-Encoding") != "" {
+		return
+	}
+	if compressibleContentType(w.Header().Get("Content-Type")) {
+		w.shouldGzip = true
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Del("Content-Length")
+		gz := gzipPool.Get().(*gzip.Writer)
+		gz.Reset(w.ResponseWriter)
+		w.gz = gz
+	}
+}
+
+func (w *gzipResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.decide(status)
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(b))
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.shouldGzip && w.gz != nil {
+		return w.gz.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func compressHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		grw := &gzipResponseWriter{ResponseWriter: w}
+		defer func() {
+			if grw.gz != nil {
+				_ = grw.gz.Close()
+				grw.gz.Reset(io.Discard)
+				gzipPool.Put(grw.gz)
+			}
+		}()
+		next.ServeHTTP(grw, r)
+	})
+}
+func (a *app) wrapRecovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; script-src 'self' https://res.wx.qq.com; frame-src https: http:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		defer func() {
 			if x := recover(); x != nil {
 				if err, ok := x.(error); ok && r.Context().Err() != nil && errors.Is(err, context.Canceled) {
@@ -351,19 +564,19 @@ func (a *app) routes() http.Handler {
 				}
 				p, ok := x.(problem)
 				if !ok {
-					log.Printf("request failure %s: %T", r.Pattern, x)
+					log.Printf("request failure %s %s: %v", r.Method, r.Pattern, x)
 					p = problem{500, "服务处理失败，请查看运行日志"}
 				}
-				if strings.HasPrefix(r.URL.Path, "/api/") || r.Method != "GET" {
+				if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" || r.Method != "GET" {
 					h.Set("Content-Type", "application/json; charset=utf-8")
 					w.WriteHeader(p.status)
-					reply(w, object{"error": p.message})
+					_ = json.NewEncoder(w).Encode(object{"error": p.message})
 				} else {
 					renderError(w, p)
 				}
 			}
 		}()
-		protected.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 func (q *request) qr() {

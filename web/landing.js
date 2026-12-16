@@ -7,107 +7,90 @@ async function send(path, data) {
     body: JSON.stringify(data),
     keepalive: true,
   })
-  if (response.status === 401) {
-    location.href = '/#login/' + root.dataset.slug
-    return
-  }
   const result = await response.json()
   if (!response.ok) throw Error(result.error)
   return result
 }
+let tracked = false
 function track(Action, el) {
+  if (tracked) return
+  tracked = true
   const Target = el?.closest('article')?.dataset.id || ''
   if (root.dataset.receipt)
     send('/event/' + root.dataset.receipt, { Action, Target }).catch(() => {})
 }
-async function copy(s) {
+async function copy(s, btn) {
+  let ok = false
   try {
     await navigator.clipboard.writeText(s)
-    message('已复制到剪贴板')
+    ok = true
   } catch {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = s
+      ta.setAttribute('readonly', '')
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+      document.body.append(ta)
+      ta.select()
+      ok = document.execCommand('copy')
+      ta.remove()
+    } catch {}
+  }
+  if (ok) {
+    message('已复制到剪贴板')
+    if (btn) {
+      const orig = btn.textContent
+      btn.textContent = '已复制 ✓'
+      setTimeout(() => {
+        btn.textContent = orig
+      }, 1500)
+    }
+  } else {
     prompt('请手动复制', s)
   }
 }
 async function init() {
+  const tabs = [...document.querySelectorAll('.tab-bar [role="tab"]')]
+  const panels = [...document.querySelectorAll('#slides article[data-id]')]
+  if (tabs.length) {
+    const activate = (id, focus = false) => {
+      for (const tab of tabs) {
+        const on = tab.dataset.tab === id
+        tab.classList.toggle('active', on)
+        tab.setAttribute('aria-selected', on ? 'true' : 'false')
+        tab.tabIndex = on ? 0 : -1
+        if (on && focus) tab.focus()
+      }
+      for (const panel of panels) {
+        panel.hidden = panel.dataset.id !== id
+      }
+    }
+    tabs.forEach((tab, idx) => {
+      tab.onclick = () => activate(tab.dataset.tab)
+      tab.onkeydown = (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+        e.preventDefault()
+        const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length]
+        activate(next.dataset.tab, true)
+      }
+    })
+  }
   let timer
   for (const img of document.querySelectorAll('.scan')) {
     img.onpointerdown = () => {
-      timer = setTimeout(() => track('press', img), 600)
+      clearTimeout(timer)
+      timer = setTimeout(() => track('press', img), 500)
     }
+    img.oncontextmenu = () => track('press', img)
     img.onpointerup = img.onpointermove = img.onpointercancel = () => clearTimeout(timer)
   }
   document.querySelectorAll('[data-copy]').forEach(
     (b) =>
       (b.onclick = () => {
-        copy(b.dataset.copy)
+        copy(b.dataset.copy, b)
         track('copy', b)
       }),
   )
   document.querySelectorAll('a').forEach((b) => (b.onclick = () => track('click', b)))
-  const claim = document.querySelector('#claim')
-  if (claim)
-    claim.onclick = async () => {
-      if (claim.disabled) return
-      claim.disabled = true
-      try {
-        const x = await send('/claim/' + root.dataset.slug, {})
-        if (x) {
-          message((x.Existing ? '已领取 · ' : '领取成功 · ') + x.Value)
-          track('click')
-        }
-      } catch (e) {
-        message(e.message)
-      } finally {
-        claim.disabled = false
-      }
-    }
-  const slides = document.querySelector('.carousel')
-  if (slides) {
-    let index = 0
-    function show(n) {
-      index = (n + slides.children.length) % slides.children.length
-      ;[...slides.children].forEach((el, i) => (el.hidden = i !== index))
-    }
-    show(0)
-    document.querySelector('#prev').onclick = () => show(index - 1)
-    document.querySelector('#next').onclick = () => show(index + 1)
-  }
-  const share = document.querySelector('#share')
-  if (!share) return
-  const title = document.querySelector('h1').textContent,
-    link = location.href.split('#')[0]
-  const meta = (name) => document.querySelector('meta[property="og:' + name + '"]').content
-  share.onclick = async () => {
-    try {
-      if (navigator.share) await navigator.share({ title, text: meta('description'), url: link })
-      else await copy(link)
-    } catch {}
-  }
-  if (root.dataset.wx !== 'true' || !navigator.userAgent.includes('MicroMessenger')) return
-  const script = document.createElement('script')
-  script.src = 'https://res.wx.qq.com/open/js/jweixin-1.6.0.js'
-  script.onerror = () => message('微信组件未加载，可复制链接分享')
-  script.onload = async () => {
-    try {
-      const res = await fetch('/api/wx/' + root.dataset.slug + '?url=' + encodeURIComponent(link))
-      const config = await res.json()
-      if (!res.ok) throw Error(config.error)
-      wx.error(() => message('微信签名失败，请核对 JS 接口安全域名'))
-      wx.ready(() => {
-        const card = { title, desc: meta('description'), link, imgUrl: meta('image') }
-        wx.updateAppMessageShareData(card)
-        wx.updateTimelineShareData(card)
-        share.onclick = () => message('请点击微信右上角菜单分享')
-      })
-      wx.config({
-        ...config,
-        debug: false,
-        jsApiList: ['updateAppMessageShareData', 'updateTimelineShareData'],
-      })
-    } catch (e) {
-      message(e.message)
-    }
-  }
-  document.head.append(script)
 }
 if (root) init()

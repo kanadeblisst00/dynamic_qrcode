@@ -36,19 +36,15 @@ func (u User) grants() []string {
 			add(k, "read create update status reset delete stats")
 		}
 	}
-	if u.can("codes") {
-		add("stock", "read import edit discard clear claim")
-	}
 	if u.can("assets") {
 		add("assets", "read upload delete")
 	}
 	add("keys", "read create update revoke audit")
 	add("account", "read password")
 	if u.Admin {
-		add("users", "read invite create update delete")
+		add("users", "read create update delete")
 		add("groups", "read create update delete")
 		add("settings", "read write")
-		add("external", "scheme")
 	}
 	return out
 }
@@ -71,13 +67,17 @@ func (q *request) need(scope string) {
 		fail(403, "密钥未获授权："+scope)
 	}
 }
-func (q *request) projectKinds(action string) []string {
+func (q *request) allowedKinds(action string) []string {
 	var allowed []string
 	for _, k := range kinds {
 		if q.user.can(k) && q.permitted(k+":"+action) {
 			allowed = append(allowed, k)
 		}
 	}
+	return allowed
+}
+func (q *request) projectKinds(action string) []string {
+	allowed := q.allowedKinds(action)
 	if q.apiKey && len(allowed) == 0 {
 		fail(403, "密钥未获授权此项目操作")
 	}

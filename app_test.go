@@ -16,7 +16,6 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -66,7 +65,7 @@ func testDatabase(t *testing.T) string {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
-	for _, k := range []string{"SETUP_TOKEN", "NOTIFY_EMAIL", "NOTIFY_WEBHOOK", "SMTP_ADDR", "WX_APP_ID", "WX_SECRET", "MINI_APP_ID", "MINI_SECRET", "TRUSTED_PROXY"} {
+	for _, k := range []string{"SETUP_TOKEN", "NOTIFY_EMAIL", "NOTIFY_WEBHOOK", "SMTP_ADDR", "TRUSTED_PROXY"} {
 		t.Setenv(k, "")
 	}
 	path := testDatabase(t)
@@ -131,12 +130,21 @@ func sample(kind string) Project {
 }
 func (f *fixture) member(name string) *fixture {
 	f.t.Helper()
-	invite := parsed[map[string]string](f.t, f.call("POST", "/api/manage/invite", object{}, 200))["Token"]
+	s := parsed[Settings](f.t, f.call("GET", "/api/settings", nil, 200))
+	wasAllowed := s.AllowRegister
+	if !wasAllowed {
+		s.AllowRegister = true
+		f.call("POST", "/api/manage/settings", object{"Settings": s}, 200)
+	}
 	other := *f
 	other.auth = nil
-	data := object{"Name": name, "Email": name + "@example.org", "Password": pass, "Token": invite}
+	data := object{"Name": name, "Email": name + "@example.org", "Password": pass}
 	other.auth = other.call("POST", "/api/auth/register", data, 200).Result().Cookies()[0]
 	other.call("POST", "/api/auth/register", data, 400)
+	if !wasAllowed {
+		s.AllowRegister = false
+		f.call("POST", "/api/manage/settings", object{"Settings": s}, 200)
+	}
 	return &other
 }
 
@@ -306,7 +314,7 @@ func TestChannelAndStatistics(t *testing.T) {
 }
 func TestShortDomainsRotationAndBatch(t *testing.T) {
 	f := setup(t)
-	s := Settings{Domains: []string{"https://one.example", "https://two.example", "https://three.example"}, BuyURL: "https://buy.example"}
+	s := Settings{Domains: []string{"https://one.example", "https://two.example", "https://three.example"}, AllowRegister: true}
 	f.call("POST", "/api/manage/settings", object{"Settings": s}, 200)
 	p := sample("short")
 	p.Domain = s.Domains[0]
@@ -340,74 +348,33 @@ func TestShortDomainsRotationAndBatch(t *testing.T) {
 	f.call("GET", "/api/projects/batch", nil, 404)
 	f.call("POST", "/api/batch", []Project{batch, sample("short")}, 200)
 }
-func TestLandingTemplatesCarouselAndReset(t *testing.T) {
+func TestLandingTemplatesAndTargetReset(t *testing.T) {
 	f := setup(t)
-	for _, kind := range []string{"shop", "external", "collection", "frame", "share"} {
+	for _, kind := range []string{"group", "service"} {
 		t.Run(kind, func(t *testing.T) {
 			p := sample(kind)
 			p.Title = "a <b> & c"
 			p.Note = "description"
-			if kind == "shop" || kind == "collection" {
-				p.Mode = "carousel"
-				p.Targets[1].Copy = "coupon"
+			if kind == "service" {
+				p.Targets[0].Label = "wx-helper"
 			}
-			if kind == "external" {
-				p.Targets[0].URL = "weixin://dl/business/?t=sample"
-			}
+			p.Mode = "round"
 			p = f.create(p)
 			html := f.call("GET", "/s/"+p.Slug, nil, 200).Body.String()
 			if !strings.Contains(html, "a &lt;b&gt; &amp; c") || strings.Contains(html, "ZgotmplZ") {
 				t.Fatal("incorrect template rendering")
 			}
-			if kind == "frame" && !strings.Contains(html, "<iframe") {
-				t.Fatal("frame missing")
+			if kind == "service" && !strings.Contains(html, `data-copy="wx-helper"`) {
+				t.Fatal("missing service copy button")
 			}
-			if p.Mode == "carousel" {
-				if !strings.Contains(html, "coupon") {
-					t.Fatal("missing slide")
-				}
-				f.call("POST", "/api/projects/"+p.Slug+"/reset", object{"Target": p.Targets[0].ID}, 200)
-				x := f.get(p.Slug)
-				if x.Hits != 1 || x.Targets[0].Hits != 0 || x.Targets[1].Hits != 1 {
-					t.Fatal("sibling counter lost")
-				}
+			f.call("GET", "/s/"+p.Slug, nil, 200)
+			f.call("POST", "/api/projects/"+p.Slug+"/reset", object{"Target": p.Targets[0].ID}, 200)
+			x := f.get(p.Slug)
+			if x.Hits != 2 || x.Targets[0].Hits != 0 || x.Targets[1].Hits != 1 {
+				t.Fatal("sibling counter lost")
 			}
 		})
 	}
-}
-func TestStockConcurrencyAndReusedName(t *testing.T) {
-	f := setup(t)
-	m := f.member("newuser")
-	p := f.create(Project{Kind: "codes", Title: "优惠券"})
-	path := "/api/projects/" + p.Slug + "/"
-	f.call("POST", path+"import", object{"CSV": "first\nsecond\nfirst\nthird"}, 200)
-	if f.get(p.Slug).Remaining != 3 {
-		t.Fatal("dedup")
-	}
-	claim := "/claim/" + p.Slug
-	var wg sync.WaitGroup
-	servers := []*fixture{m, m.peer()}
-	for i := range 12 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			w := servers[i%2].raw("POST", claim, nil, "")
-			if w.Code != 200 || !strings.Contains(w.Body.String(), "first") {
-				t.Errorf("duplicate allocation %d", w.Code)
-			}
-		}()
-	}
-	wg.Wait()
-	if f.get(p.Slug).Remaining != 2 {
-		t.Fatal("incorrect stock")
-	}
-	f.call("POST", "/api/manage/delete-user", object{"User": User{ID: 2}}, 200)
-	m = f.member("newuser")
-	if !strings.Contains(m.call("POST", claim, nil, 200).Body.String(), "second") {
-		t.Fatal("identity reused")
-	}
-	f.call("POST", path+"clear-stock", object{}, 200)
-	f.call("POST", claim, nil, 409)
 }
 func TestUploadTypesDomainAndReferences(t *testing.T) {
 	f := setup(t)
@@ -476,60 +443,6 @@ func TestRecoveryFailureSingleUseAndExpiry(t *testing.T) {
 type transport func(*http.Request) (*http.Response, error)
 
 func (fn transport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
-func TestWeChatSignatureAndMiniProgram(t *testing.T) {
-	if signWX("ticket", "123", 1700000000, "https://example.org/s/abc?z=1&a=a%2Fb#fragment") != "32039c364c3636b14a44137d7768828ea40be421" {
-		t.Fatal("signature vector")
-	}
-	f := setup(t)
-	for _, k := range []string{"WX_APP_ID", "WX_SECRET", "MINI_APP_ID", "MINI_SECRET"} {
-		t.Setenv(k, "test")
-	}
-	old := client
-	t.Cleanup(func() { client = old })
-	calls := 0
-	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
-		calls++
-		data := map[string]string{"/cgi-bin/token": `{"access_token":"fake","expires_in":7200}`, "/cgi-bin/ticket/getticket": `{"ticket":"ticket","expires_in":7200}`, "/sns/jscode2session": `{"openid":"customer"}`}[r.URL.Path]
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}}, nil
-	})}
-	p := f.create(sample("share"))
-	raw := p.URL + "?from=1&key=a%2Fb"
-	for range 2 {
-		v := parsed[struct {
-			NonceStr, Signature string
-			Timestamp           int64
-		}](t, f.call("GET", "/api/wx/"+p.Slug+"?url="+url.QueryEscape(raw+"#unused"), nil, 200))
-		if v.Signature != signWX("ticket", v.NonceStr, v.Timestamp, raw) {
-			t.Fatal("canonical URL mismatch")
-		}
-	}
-	for _, path := range []string{"/s/?key=", "/s/index.php?key="} {
-		raw := testBase + path + p.Slug + "&from=legacy"
-		endpoint := "/api/wx/" + p.Slug + "?url="
-		f.call("GET", endpoint+url.QueryEscape(raw), nil, 200)
-		f.call("GET", endpoint+url.QueryEscape(testBase+path+"other"), nil, 400)
-	}
-	if calls != 2 {
-		t.Fatal("ticket not cached")
-	}
-	f.call("GET", "/api/wx/"+p.Slug+"?url="+url.QueryEscape("https://other.example/s/"+p.Slug), nil, 400)
-	external := f.create(sample("external"))
-	signPath := "/api/wx/" + external.Slug + "?url=" + url.QueryEscape(external.URL)
-	f.call("GET", signPath, nil, 200)
-	external.Expires = f.now().Unix() - 60
-	f.edit(external)
-	f.call("GET", signPath, nil, 410)
-	codes := f.create(Project{Kind: "codes", Title: "mini"})
-	f.call("POST", "/api/projects/"+codes.Slug+"/import", object{"CSV": "one\ntwo"}, 200)
-	f.auth = nil
-	for n := range 2 {
-		f.call("POST", "/api/mini/"+codes.Slug, object{"Code": fmt.Sprint(n)}, 200)
-	}
-	var remaining int
-	if err := f.db.QueryRow("SELECT count(*) FROM stock WHERE identity IS NULL").Scan(&remaining); err != nil || remaining != 1 {
-		t.Fatal("mini dedup", err)
-	}
-}
 func TestPersistenceAndExpiry(t *testing.T) {
 	f := setup(t)
 	p := sample("short")
@@ -603,7 +516,7 @@ func TestRoutingGuardAndProxy(t *testing.T) {
 			t.Fatal("fallback cached as success")
 		}
 	}
-	r := httptest.NewRequest("POST", testBase+"/api/manage/invite", nil)
+	r := httptest.NewRequest("POST", testBase+"/api/manage/settings", nil)
 	r.RemoteAddr = "127.0.0.1:8000"
 	r.Header.Set("X-Real-IP", "192.0.2.50")
 	r.AddCookie(f.auth)
@@ -622,30 +535,6 @@ func TestRoutingGuardAndProxy(t *testing.T) {
 	img := f.call("GET", "/qr/"+p.Slug, nil, 200)
 	if !bytes.HasPrefix(img.Body.Bytes(), []byte("\x89PNG")) {
 		t.Fatal("not a PNG")
-	}
-}
-func TestStockIntervalBanAndEditing(t *testing.T) {
-	f := setup(t)
-	p := f.create(Project{Kind: "codes", Title: "兑换", Repeat: true, Interval: 120})
-	path := "/api/projects/" + p.Slug + "/"
-	f.call("POST", path+"import", object{"CSV": "item-1\nitem-2\nitem-3"}, 200)
-	f.call("POST", path+"edit-code", object{"ID": 1, "Value": "updated"}, 200)
-	f.call("POST", path+"discard", object{"ID": 3}, 200)
-	now := time.Now()
-	f.now = func() time.Time { return now }
-	for range 2 {
-		if !strings.Contains(f.call("POST", "/claim/"+p.Slug, nil, 200).Body.String(), "updated") {
-			t.Fatal("interval failed")
-		}
-	}
-	p.Blocked = []string{"admin"}
-	p = f.edit(p)
-	f.call("POST", "/claim/"+p.Slug, nil, 403)
-	p.Blocked = nil
-	f.edit(p)
-	now = now.Add(2 * time.Minute)
-	if !strings.Contains(f.call("POST", "/claim/"+p.Slug, nil, 200).Body.String(), "item-2") {
-		t.Fatal("interval did not expire")
 	}
 }
 
@@ -747,85 +636,7 @@ func TestMultiInstanceSetupAndQuotas(t *testing.T) {
 	race("/api/projects", sample("short"), 429)
 }
 
-func TestBuiltinModules(t *testing.T) {
-	f := setup(t)
-	m := f.member("editor")
-	p := sample("frame")
-	p.FrameMode = "guide"
-	p = m.create(p)
-	guide := m.call("GET", "/s/"+p.Slug, nil, 200).Body.String()
-	if strings.Contains(guide, "<iframe") || !strings.Contains(guide, "复制链接") || !strings.Contains(guide, p.Targets[0].URL) {
-		t.Fatal("invalid guide page")
-	}
-	p.FrameMode = "other"
-	m.call("PUT", "/api/projects/"+p.Slug, p, 400)
-	c := m.create(Project{Kind: "collection", Title: "图文", Mode: "list", Targets: []Target{{Body: "<script>demo</script>"}, {Label: "second", Copy: "copy"}}})
-	c.Targets[0], c.Targets[1] = c.Targets[1], c.Targets[0]
-	c = m.edit(c)
-	page := f.call("GET", "/s/"+c.Slug, nil, 200).Body.String()
-	if !strings.Contains(page, "&lt;script&gt;demo") || !strings.Contains(page, "second") || strings.Index(page, "second") > strings.Index(page, "&lt;script&gt;demo") {
-		t.Fatal("body escaping or ordering")
-	}
-	x := m.create(Project{Kind: "external", Title: "外链", Targets: []Target{{URL: "weixin://dl/business/?t=abc"}}})
-	external := f.call("GET", "/s/"+x.Slug, nil, 200).Body.String()
-	if !strings.Contains(external, "weixin://dl/business/") || !strings.Contains(external, "<small>微信</small>") {
-		t.Fatal("missing external link")
-	}
-	f.call("POST", "/api/manage/team", object{"Team": Team{ID: 1, Name: "成员", Modules: "short"}}, 200)
-	for _, p := range []Project{p, c, x} {
-		m.call("GET", "/api/projects/"+p.Slug, nil, 403)
-		f.call("GET", "/s/"+p.Slug, nil, 410)
-	}
-}
-
-func TestBuiltinScheme(t *testing.T) {
-	f := setup(t)
-	input := object{"Path": "pages/home/index", "Query": "from=card&n=2"}
-	const endpoint = "/api/external/scheme"
-	f.member("reader").call("POST", endpoint, input, 403)
-	f.call("POST", endpoint, input, 503)
-	f.call("POST", endpoint, object{"Path": "https://example.org"}, 400)
-	t.Setenv("MINI_APP_ID", "mini")
-	t.Setenv("MINI_SECRET", "test-only")
-	old := client
-	t.Cleanup(func() { client = old })
-	tokens := 0
-	link := "weixin://dl/business/?t=demo"
-	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
-		var data string
-		switch r.URL.Path {
-		case "/cgi-bin/token":
-			tokens++
-			if r.URL.Query().Get("appid") != "mini" {
-				t.Fatal("wrong credentials")
-			}
-			data = encode(object{"access_token": "mock", "expires_in": 7200})
-		case "/wxa/generatescheme":
-			var v struct {
-				Jump map[string]string `json:"jump_wxa"`
-			}
-			if r.URL.Query().Get("access_token") != "mock" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&v) != nil || v.Jump["path"] != input["Path"] || v.Jump["query"] != input["Query"] || v.Jump["env_version"] != "release" {
-				t.Fatal("unexpected request")
-			}
-			data = encode(object{"openlink": link})
-		default:
-			t.Fatal("unexpected endpoint")
-		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
-	})}
-	for range 2 {
-		if got := parsed[map[string]string](t, f.call("POST", endpoint, input, 200))["URL"]; got != link {
-			t.Fatal("scheme response")
-		}
-	}
-	if tokens != 1 {
-		t.Fatal("mini token not cached")
-	}
-	link = "https://example.org"
-	f.call("POST", endpoint, input, 502)
-}
-
-func TestActionInputAndStockConflicts(t *testing.T) {
+func TestActionInputAndRemovedPromoModules(t *testing.T) {
 	f := setup(t)
 	p := f.create(sample("short"))
 	path := "/api/projects/" + p.Slug + "/"
@@ -838,14 +649,13 @@ func TestActionInputAndStockConflicts(t *testing.T) {
 	}
 	f.call("POST", path+"status", object{}, 400)
 	f.call("POST", path+"status", object{"Disabled": false}, 200)
-	c := f.create(Project{Kind: "codes", Title: "库存"})
-	path = "/api/projects/" + c.Slug + "/"
-	f.call("POST", path+"import", object{"CSV": "one\ntwo"}, 200)
-	f.call("POST", path+"edit-code", object{"ID": 2, "Value": "  "}, 400)
-	f.call("POST", "/claim/"+c.Slug, nil, 200)
-	f.call("POST", path+"discard", object{"ID": 1}, 409)
-	f.call("POST", path+"discard", object{"ID": 2}, 200)
-	f.call("POST", path+"discard", object{"ID": 2}, 409)
+	for _, kind := range []string{"share", "shop", "external", "frame", "collection", "codes"} {
+		f.call("POST", "/api/projects", sample(kind), 400)
+	}
+	f.call("POST", "/claim/"+p.Slug, nil, 404)
+	f.call("POST", "/api/mini/"+p.Slug, object{"Code": "x"}, 404)
+	f.call("POST", "/api/external/scheme", object{"Path": "pages/home/index"}, 404)
+	f.call("GET", "/api/wx/"+p.Slug, nil, 404)
 }
 func TestAccountDefaultsAndQuota(t *testing.T) {
 	f := setup(t)
@@ -867,53 +677,16 @@ func TestCanonicalBlockedIP(t *testing.T) {
 
 func TestInvalidAdminChanges(t *testing.T) {
 	f := setup(t)
-	f.call("POST", "/api/manage/settings", object{"Settings": Settings{BuyURL: "https://example.org/buy"}}, 200)
+	f.call("POST", "/api/manage/settings", object{"Settings": Settings{AllowRegister: true}}, 200)
 	for _, in := range []object{{}, {"Settings": nil}} {
 		f.call("POST", "/api/manage/settings", in, 400)
 	}
 	f.call("POST", "/api/manage/team", object{"Team": Team{ID: 99, Name: "missing", Domains: []string{}}}, 404)
 	f.call("POST", "/api/manage/user", object{"User": User{ID: 99, Team: 1, Email: "missing@example.org"}}, 404)
 	state := parsed[struct{ Settings Settings }](t, f.call("GET", "/api/state", nil, 200))
-	if state.Settings.BuyURL != "https://example.org/buy" || len(state.Settings.TeamDomains) > 0 {
+	if !state.Settings.AllowRegister || len(state.Settings.TeamDomains) > 0 {
 		t.Fatal("invalid change altered settings")
 	}
-}
-
-func TestStockViews(t *testing.T) {
-	f := setup(t)
-	p := f.create(Project{Kind: "codes", Title: "翻页"})
-	path := "/api/projects/" + p.Slug
-	var csv strings.Builder
-	for i := 1; i <= 101; i++ {
-		fmt.Fprintf(&csv, "code-%d\n", i)
-	}
-	f.call("POST", path+"/import", object{"CSV": csv.String()}, 200)
-	f.call("GET", "/s/"+p.Slug, nil, 200)
-	if strings.Contains(f.call("GET", path+"?view=visits", nil, 200).Body.String(), "Stock") {
-		t.Fatal("visit view included inventory")
-	}
-	type page struct {
-		Stock           []Code
-		Next, Remaining int
-		Visits          []object
-	}
-	a := parsed[page](t, f.call("GET", path+"?view=stock", nil, 200))
-	if len(a.Stock) != 100 || a.Next != a.Stock[99].ID || a.Remaining != 101 || a.Visits != nil {
-		t.Fatal("incorrect first page")
-	}
-	f.call("POST", path+"/discard", object{"ID": a.Stock[0].ID}, 200)
-	b := parsed[page](t, f.call("GET", path+fmt.Sprint("?view=stock&after=", a.Next), nil, 200))
-	if len(b.Stock) != 1 || b.Stock[0].Value != "code-101" || b.Next != 0 || b.Remaining != 100 {
-		t.Fatal("unstable cursor")
-	}
-	legacy := parsed[page](t, f.call("GET", path, nil, 200))
-	if len(legacy.Stock) != 100 || len(legacy.Visits) != 1 {
-		t.Fatal("legacy response changed")
-	}
-	f.call("GET", path+"?view=stock&after=-1", nil, 400)
-	f.call("GET", path+"?view=other", nil, 400)
-	m := f.member("another")
-	m.call("GET", path+"?view=stock", nil, 404)
 }
 
 func TestMergedStickyLimit(t *testing.T) {
@@ -969,4 +742,32 @@ func TestStaleConsoleActions(t *testing.T) {
 	if f.get(next.Slug).Hits != 2 {
 		t.Fatal("malformed tracking disrupted visit")
 	}
+}
+
+func TestRegistrationToggle(t *testing.T) {
+	f := setup(t)
+	anon := *f
+	anon.auth = nil
+	type pubState struct {
+		Ready, AllowRegister bool
+	}
+	if s := parsed[pubState](t, anon.call("GET", "/api/state", nil, 200)); !s.Ready || s.AllowRegister {
+		t.Fatal("registration should be disabled by default")
+	}
+	reg := object{"Name": "selfuser", "Email": "selfuser@example.org", "Password": pass}
+	anon.call("POST", "/api/auth/register", reg, 403)
+	f.call("POST", "/api/manage/invite", object{}, 404)
+
+	f.call("POST", "/api/manage/settings", object{"Settings": Settings{AllowRegister: true}}, 200)
+	if s := parsed[pubState](t, anon.call("GET", "/api/state", nil, 200)); !s.AllowRegister {
+		t.Fatal("expected AllowRegister in public state")
+	}
+	res := anon.call("POST", "/api/auth/register", reg, 200)
+	if len(res.Result().Cookies()) != 1 {
+		t.Fatal("expected session cookie after registration")
+	}
+	anon.call("POST", "/api/auth/register", reg, 400)
+
+	f.call("POST", "/api/manage/settings", object{"Settings": Settings{AllowRegister: false}}, 200)
+	anon.call("POST", "/api/auth/register", object{"Name": "blocked", "Email": "blocked@example.org", "Password": pass}, 403)
 }

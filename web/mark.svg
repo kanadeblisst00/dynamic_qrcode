@@ -1,4 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
-<rect width="40" height="40" rx="12" fill="#435af3"/>
-<path d="M10 16v-4q0-2 2-2h4m8 0h4q2 0 2 2v4m0 8v4q0 2-2 2h-4m-8 0h-4q-2 0-2-2v-4" stroke="white" stroke-width="3.3" stroke-linecap="round"/>
-<path d="m14 21 5-6 7 4-5 6z" fill="#83f4e8"/></svg>
+  <defs>
+    <linearGradient id="mashu-bg" x1="2" y1="2" x2="38" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0F1A22"/>
+      <stop offset="1" stop-color="#133438"/>
+    </linearGradient>
+    <linearGradient id="mashu-jade" x1="21" y1="21" x2="33" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2DD4BF"/>
+      <stop offset="1" stop-color="#14B8A6"/>
+    </linearGradient>
+  </defs>
+  <rect width="40" height="40" rx="11" fill="url(#mashu-bg)"/>
+  <rect x="1" y="1" width="38" height="38" rx="10" stroke="#2DD4BF" stroke-opacity=".24" stroke-width="1.2"/>
+  <rect x="7" y="7" width="11" height="11" rx="2.8" stroke="#F8FAF9" stroke-width="2.4"/>
+  <rect x="11" y="11" width="3" height="3" rx=".8" fill="#F8FAF9"/>
+  <rect x="22" y="7" width="11" height="11" rx="2.8" stroke="#F8FAF9" stroke-width="2.4"/>
+  <rect x="26" y="11" width="3" height="3" rx=".8" fill="#F8FAF9"/>
+  <rect x="7" y="22" width="11" height="11" rx="2.8" stroke="#F8FAF9" stroke-width="2.4"/>
+  <rect x="11" y="26" width="3" height="3" rx=".8" fill="#F8FAF9"/>
+  <path d="M27.5 21.5 33.5 27.5 27.5 33.5 21.5 27.5Z" fill="url(#mashu-jade)"/>
+  <circle cx="27.5" cy="27.5" r="2.1" fill="#F97352"/>
+</svg>

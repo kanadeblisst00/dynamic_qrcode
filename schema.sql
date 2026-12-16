@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS teams (
     quota integer NOT NULL CHECK (quota >= 0)
 );
 INSERT INTO teams (id, name, modules, quota)
-VALUES (1, '默认成员', 'group,service,channel,short,shop,share,external,frame,collection,codes,assets,api', 0)
+VALUES (1, '默认成员', 'group,service,channel,short,assets,api', 0)
 ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -86,18 +86,6 @@ CREATE TABLE IF NOT EXISTS assets (
     content bytea NOT NULL
 );
 CREATE INDEX IF NOT EXISTS assets_owner_idx ON assets (owner, seq DESC);
-CREATE TABLE IF NOT EXISTS stock (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    slug text NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
-    value text NOT NULL,
-    identity text,
-    claimant text,
-    claimed bigint,
-    UNIQUE (slug, value)
-);
-CREATE INDEX IF NOT EXISTS stock_idx ON stock (slug, identity);
-CREATE INDEX IF NOT EXISTS stock_page ON stock (slug, id);
-CREATE INDEX IF NOT EXISTS stock_available ON stock (slug, id) WHERE claimant IS NULL;
 
 CREATE TABLE IF NOT EXISTS exposures (
     slug text NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
@@ -121,3 +109,14 @@ CREATE TABLE IF NOT EXISTS api_audit (
     target text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS api_audit_owner ON api_audit(owner,id DESC);
+
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS link_quota integer NOT NULL DEFAULT 0 CHECK (link_quota >= 0);
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS max_visits integer NOT NULL DEFAULT 0 CHECK (max_visits >= 0);
+
+ALTER TABLE hits ADD COLUMN IF NOT EXISTS province text NOT NULL DEFAULT '';
+ALTER TABLE hits ADD COLUMN IF NOT EXISTS city text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS hits_day_idx ON hits (day, slug);
+CREATE INDEX IF NOT EXISTS hits_at_idx ON hits (at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS projects_owner_updated_idx ON projects (owner, updated DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS hits_slug_at_idx ON hits (slug, at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sticky_slug_expires_idx ON sticky (slug, expires);
