@@ -16,6 +16,7 @@
 <article data-id="{{$it.ID}}"{{if $.P.Tabs}} id="panel-{{$it.ID}}" role="tabpanel" aria-labelledby="tab-{{$it.ID}}"{{if ne $i 0}} hidden{{end}}{{end}}>
 {{if $it.Image}}<div class="qr-frame"><img class="scan" alt="{{if $it.Label}}{{$it.Label}}{{else if $it.Group}}{{$it.Group}}{{else}}推广图片{{end}}" src="{{safe $it.Image}}"></div>{{end}}
 {{if $it.Label}}<h3>{{$it.Label}}</h3>{{end}}
+{{if and $.P.ShowMemberCount (eq $.P.Kind "group") (gt $it.MemberUpdatedAt 0)}}<p class="member-badge">当前群人数：<b>{{$it.MemberCount}}</b>{{if gt $it.MemberLimit 0}} / {{$it.MemberLimit}}{{end}} 人</p>{{end}}
 {{if or (eq $.P.Kind "group") (eq $.P.Kind "service")}}<p class="scan-tip">长按识别或保存二维码</p>{{end}}
 {{if and (eq $.P.Kind "service") $it.Label}}<button type="button" data-copy="{{$it.Label}}">复制微信号</button>{{end}}
 {{if $it.URL}}<a class="primary btn" href="{{safe $it.URL}}" rel="noopener noreferrer">前往查看 <span>↗</span></a>

@@ -83,6 +83,25 @@ function syncAssetPreview(input) {
     img.removeAttribute('src')
   }
 }
+function targetSyncMeta(k, t) {
+  if (k !== 'group' || (!t.MemberUpdatedAt && !t.QRUpdatedAt && !t.AutoManaged)) return ''
+  const parts = []
+  if (t.AutoManaged) parts.push('<span class="pill info">自动同步</span>')
+  if (t.MemberUpdatedAt) {
+    const full = t.MemberLimit > 0 && t.MemberCount >= t.MemberLimit
+    parts.push(
+      `<span class="pill ${full ? 'warn' : 'ok'}">群人数 ${t.MemberCount}${t.MemberLimit > 0 ? ' / ' + t.MemberLimit : ''}${full ? '（已满）' : ''}</span>`,
+    )
+  }
+  if (t.QRExpiresAt > 0) {
+    const remain = t.QRExpiresAt - Math.floor(Date.now() / 1000)
+    if (remain <= 0) parts.push('<span class="pill off">二维码已过期</span>')
+    else if (remain <= 86400) parts.push('<span class="pill warn">24小时内过期</span>')
+  }
+  if (t.QRNote) parts.push(`<small>${esc(t.QRNote)}</small>`)
+  else if (t.MemberUpdatedAt) parts.push(`<small>同步于 ${fmt(t.MemberUpdatedAt)}</small>`)
+  return `<div class="meta-row">${parts.join('')}</div>`
+}
 function targetHTML(k, t) {
   const scan = ['group', 'service'].includes(k)
   return `<fieldset data-id="${esc(t.ID)}"><div class="spread"><b>目标 <span class="number"></span></b><div class="actions">
@@ -92,7 +111,8 @@ function targetHTML(k, t) {
  ${scan ? `<div class="target-group-row">${field('Group', '分组标签（如：微信、支付宝）', t.Group, 'text', 'maxlength="40" list="tab-group-presets" placeholder="例如：微信、支付宝"')}</div>` : ''}
  ${scan ? image('Image', '二维码图片', t.Image) : ''}
  ${field('URL', scan ? '或填写链接，自动生成二维码' : '目标网址', t.URL, 'text', 'placeholder="https://"')}
- <div class="grid">${number('TargetLimit', '阈值 · 0 不限', t.Limit)}${select('Device', '设备分流规则', devices, t.Device)}</div>
+ <div class="grid">${number('TargetLimit', '访问阈值 · 0 不限', t.Limit)}${k === 'group' ? number('MemberLimit', '群人数上限 · 0 不限（扫码上限200）', t.MemberLimit || 0) : ''}${select('Device', '设备分流规则', devices, t.Device)}</div>
+ ${targetSyncMeta(k, t)}
  <div class="spread">${toggle('Disabled', '停用此目标', t.Disabled)}${t.ID ? `<small>访问 ${t.Hits} 次 · 互动 ${t.Actions} 次</small>` : ''}</div></fieldset>`
 }
 export function edit(c, k, p = {}) {
@@ -123,6 +143,7 @@ export function edit(c, k, p = {}) {
  ${k === 'group' ? select('Merge', '并流到其他群活码', groups, p.Merge) : ''}
  ${select('Mode', '展示与分流', modes, p.Mode)}
  ${scan ? `${toggle('Tabs', '开启分组标签页（按分组切换展示，组内仍按上方规则分流）', p.Tabs)}<datalist id="tab-group-presets"><option value="微信"><option value="支付宝"></datalist>` : ''}
+ ${k === 'group' ? toggle('ShowMemberCount', '在公开落地页显示当前群人数（默认关闭）', p.ShowMemberCount) : ''}
  <div id="targets"></div><button type="button" class="soft" id="add">${icon('plus', 16)} 添加目标</button>
  <details><summary>访问规则与域名</summary>
  <div class="grid">${select('Audience', '允许访问', audiences, p.Audience)}${field('Expires', '到期时间', iso(p.Expires), 'datetime-local')}
@@ -141,6 +162,7 @@ export function edit(c, k, p = {}) {
         Sticky: !!v.Sticky,
         Notify: !!v.Notify,
         Tabs: !!v.Tabs,
+        ShowMemberCount: k === 'group' ? !!v.ShowMemberCount : false,
         Disabled: !!p.Disabled,
         Expires: unix(v.Expires),
         Limit: Number(v.Limit),
@@ -268,7 +290,7 @@ async function detail(c, p) {
   const d = modal(
     '访问详情',
     `<h3>${esc(x.Title)}</h3><p>累计 ${x.Hits} 次 · 今日 ${x.Today} 次 · 互动 ${x.Actions} 次</p>
- ${(x.Targets || []).map((t, i) => `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}</small><button type="button" data-reset="${t.ID}">清零</button></div>`).join('')}
+ ${(x.Targets || []).map((t, i) => `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${t.AutoManaged ? '<span class="pill info">自动同步</span> ' : ''}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}${x.Kind === 'group' && (t.MemberUpdatedAt || t.MemberLimit) ? ` · 群人数 ${t.MemberCount}${t.MemberLimit ? '/' + t.MemberLimit : ''}` : ''}</small><button type="button" data-reset="${t.ID}">清零</button></div>`).join('')}
  <div class="spread"><h3>最近来源</h3><button type="button" data-reset="" class="danger">清空访问数据</button></div>
  ${Visits.map((v) => `<div class="line"><span>${esc(v.IP)}${v.Province ? ` · ${esc(formatRegion(v.Province, v.City, ' '))}` : ''} · ${esc(deviceLabel(v.Device))} / ${esc(platformLabel(v.App))}<small>${fmt(v.Last)} ${esc(v.Campaign)}</small></span><b>${v.Count} 次</b></div>`).join('') || empty('暂无访问记录')}`,
   )
@@ -292,8 +314,9 @@ export function projectRows(c, list, selectable = false) {
         const targetCount = (p.Targets || []).length
         const modeText = modeShort[p.Mode] || '顺序'
         const limitPct = p.Limit > 0 ? Math.min(100, Math.round((p.Hits * 100) / p.Limit)) : 0
+        const hasAutoSync = p.Kind === 'group' && (p.Targets || []).some((t) => t.AutoManaged)
         return `<div class="project ${selectable ? 'selectable' : ''}" data-row="${i}">${selectable ? `<input type="checkbox" data-batch-item value="${esc(p.Slug)}" aria-label="选择项目">` : ''}${badge(p.Kind, Object.keys(descriptions).indexOf(p.Kind))}
- <div class="title"><b>${esc(p.Title)}</b><a target="_blank" rel="noopener" href="${esc(p.URL)}">${names[p.Kind]} · /s/${esc(p.Slug)}</a><div class="meta-row"><span>${targetCount} 个目标</span><span>${modeText}</span>${p.Tabs ? '<span>分组标签</span>' : ''}${p.Sticky ? '<span>7天去重</span>' : ''}${p.Limit > 0 ? `<span>上限 ${p.Hits}/${p.Limit}</span>` : ''}</div>${p.Limit > 0 ? `<div class="usage-bar" title="访问配额已用 ${limitPct}%"><span style="width:${limitPct}%"></span></div>` : ''}</div>
+ <div class="title"><b>${esc(p.Title)}</b><a target="_blank" rel="noopener" href="${esc(p.URL)}">${names[p.Kind]} · /s/${esc(p.Slug)}</a><div class="meta-row"><span>${targetCount} 个目标</span><span>${modeText}</span>${hasAutoSync ? '<span>自动同步</span>' : ''}${p.Tabs ? '<span>分组标签</span>' : ''}${p.Sticky ? '<span>7天去重</span>' : ''}${p.Limit > 0 ? `<span>上限 ${p.Hits}/${p.Limit}</span>` : ''}</div>${p.Limit > 0 ? `<div class="usage-bar" title="访问配额已用 ${limitPct}%"><span style="width:${limitPct}%"></span></div>` : ''}</div>
  <span class="status ${p.Disabled || expired ? 'off' : ''}">${p.Disabled ? '已停用' : expired ? '已过期' : '运行中'}</span>
  <div class="count" data-act="detail" role="button" tabindex="0" title="点击查看访问详情"><b>${p.Hits.toLocaleString()}</b><small>今日 ${p.Today}</small></div>
  <div class="actions"><button type="button" class="icon" data-act="copy" title="复制推广链接" aria-label="复制推广链接">${icon('copy', 15)}</button><button data-act="share">分享</button><button data-act="edit">编辑</button><button data-act="more" aria-label="更多操作">${icon('more')}</button></div></div>`

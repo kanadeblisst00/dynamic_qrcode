@@ -1,8 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"image"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -18,12 +24,23 @@ type Target struct {
 	ID, Label, Group, URL, Image, Device string
 	Disabled                             bool
 	Limit, Hits, Actions                 int
+	MemberCount                          int    `json:",omitempty"`
+	MemberLimit                          int    `json:",omitempty"`
+	MemberUpdatedAt                      int64  `json:",omitempty"`
+	QRUpdatedAt                          int64  `json:",omitempty"`
+	QRExpiresAt                          int64  `json:",omitempty"`
+	QRNote                               string `json:",omitempty"`
+	QRSourceURL                          string `json:",omitempty"`
+	QRImageHash                          string `json:",omitempty"`
+	ExternalKey                          string `json:",omitempty"`
+	AutoManaged                          bool   `json:",omitempty"`
 }
 type Project struct {
 	Pool                                                                   []string
 	Slug, Kind, Title, Note, Mode, Audience, Fallback, Merge, Hours, Cover string
 	Domain, Entry, Landing                                                 string
 	Disabled, Sticky, Notify, Tabs                                         bool
+	ShowMemberCount                                                        bool `json:",omitempty"`
 	Expires, Created, Updated                                              int64
 	Limit, Version, Hits, Today, Actions                                   int
 	Targets                                                                []Target
@@ -109,6 +126,7 @@ func (q *request) validate(p *Project, old Project) {
 	}
 	require(slices.Contains(validModes, p.Mode), "分配模式无效")
 	require(!p.Tabs || p.Kind == "group" || p.Kind == "service", "仅群活码和客服码支持分组标签页")
+	require(!p.ShowMemberCount || p.Kind == "group", "仅群活码支持展示群人数")
 	require(slices.Contains(validAudiences, p.Audience), "访问限制无效")
 	require(p.Hours == "" || hoursRE.MatchString(p.Hours), "请使用 09:00-18:00 格式")
 	require(len(p.Pool) == 0 || p.Kind == "short" && len(p.Pool) <= 50 && p.Landing == "", "轮询落地域名时请留空固定落地域名")
@@ -156,8 +174,11 @@ func (q *request) validate(p *Project, old Project) {
 	for i := range p.Targets {
 		t := &p.Targets[i]
 		t.Image = q.picture(t.Image, assets)
+		var prev *Target
 		if t.ID != "" {
-			require(slices.ContainsFunc(old.Targets, func(v Target) bool { return v.ID == t.ID }) && !seen[t.ID], "无效的目标编号")
+			idx := slices.IndexFunc(old.Targets, func(v Target) bool { return v.ID == t.ID })
+			require(idx >= 0 && !seen[t.ID], "无效的目标编号")
+			prev = &old.Targets[idx]
 		} else {
 			t.ID = token(8)
 		}
@@ -167,7 +188,52 @@ func (q *request) validate(p *Project, old Project) {
 		if p.Tabs {
 			require(t.Group != "", "开启分组标签页后，请为每个目标填写分组名称")
 		}
-		require(t.Limit >= 0 && len(t.Label) <= 500, "请检查目标内容及阈值")
+		require(t.Limit >= 0 && t.MemberLimit >= 0 && t.MemberCount >= 0 && len(t.Label) <= 500, "请检查目标内容及阈值")
+		require(len(t.QRNote) <= 500 && len(t.ExternalKey) <= 256 && len(t.QRImageHash) <= 128, "请检查群活码同步字段")
+		require(t.QRSourceURL == "" || httpURL(t.QRSourceURL), "群二维码原始链接格式无效")
+		require(t.MemberUpdatedAt >= 0 && t.QRUpdatedAt >= 0 && t.QRExpiresAt >= 0, "同步时间戳无效")
+		if p.Kind != "group" {
+			t.MemberCount, t.MemberLimit = 0, 0
+			t.MemberUpdatedAt, t.QRUpdatedAt, t.QRExpiresAt = 0, 0, 0
+			t.QRNote, t.QRSourceURL, t.QRImageHash, t.ExternalKey = "", "", "", ""
+			t.AutoManaged = false
+		} else if prev != nil {
+			// Preserve server-synced telemetry on full-project console/API edits unless explicitly replaced.
+			if t.MemberCount == 0 && t.MemberUpdatedAt == 0 && prev.MemberUpdatedAt > 0 {
+				t.MemberCount = prev.MemberCount
+				t.MemberUpdatedAt = prev.MemberUpdatedAt
+			}
+			if t.ExternalKey == "" {
+				t.ExternalKey = prev.ExternalKey
+			}
+			if !t.AutoManaged {
+				t.AutoManaged = prev.AutoManaged
+			}
+			if t.Image == prev.Image {
+				if t.QRUpdatedAt == 0 {
+					t.QRUpdatedAt = prev.QRUpdatedAt
+				}
+				if t.QRExpiresAt == 0 {
+					t.QRExpiresAt = prev.QRExpiresAt
+				}
+				if t.QRNote == "" {
+					t.QRNote = prev.QRNote
+				}
+				if t.QRSourceURL == "" {
+					t.QRSourceURL = prev.QRSourceURL
+				}
+				if t.QRImageHash == "" {
+					t.QRImageHash = prev.QRImageHash
+				}
+			} else {
+				// Manually replacing the image invalidates the previous auto-synced hash/expiry metadata.
+				t.QRImageHash = ""
+				t.QRSourceURL = ""
+				t.QRExpiresAt = 0
+				t.QRNote = ""
+				t.QRUpdatedAt = 0
+			}
+		}
 		require(slices.Contains(validDevices, t.Device), "设备类型无效")
 		require(t.URL == "" || httpURL(t.URL), "请填写有效的目标链接")
 		switch p.Kind {
@@ -480,4 +546,301 @@ func (q *request) batchDeleteProjects() {
 	n, _ := res.RowsAffected()
 	q.auditTarget = strconv.FormatInt(n, 10) + " projects"
 	q.send(object{"Deleted": n})
+}
+
+type targetSyncInput struct {
+	TargetID        string  `json:"TargetID"`
+	ExternalKey     string  `json:"ExternalKey"`
+	CreateIfMissing bool    `json:"CreateIfMissing"`
+	Label           *string `json:"Label"`
+	Group           *string `json:"Group"`
+	MemberCount     *int    `json:"MemberCount"`
+	MemberLimit     *int    `json:"MemberLimit"`
+	QRImageBase64   *string `json:"QRImageBase64"`
+	QRURL           *string `json:"QRURL"`
+	QRImageHash     *string `json:"QRImageHash"`
+	QRNote          *string `json:"QRNote"`
+	QRExpiresAt     *int64  `json:"QRExpiresAt"`
+	CleanupOldAsset *bool   `json:"CleanupOldAsset"`
+}
+
+func digestBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func decodeSyncImage(encoded string) ([]byte, string, string, bool) {
+	s := strings.TrimSpace(encoded)
+	if s == "" {
+		return nil, "", "", false
+	}
+	if strings.HasPrefix(s, "data:") {
+		idx := strings.IndexByte(s, ',')
+		if idx < 0 {
+			return nil, "", "", false
+		}
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(s)
+		if err != nil {
+			return nil, "", "", false
+		}
+	}
+	if len(raw) == 0 || len(raw) > 5<<20 {
+		return nil, "", "", false
+	}
+	mime := http.DetectContentType(raw)
+	var ext string
+	switch mime {
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/png":
+		ext = ".png"
+	case "image/gif":
+		ext = ".gif"
+	default:
+		return nil, "", "", false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 16000000 {
+		return nil, "", "", false
+	}
+	if _, _, err := image.Decode(bytes.NewReader(raw)); err != nil {
+		return nil, "", "", false
+	}
+	return raw, mime, ext, true
+}
+
+func (q *request) assetExists(assetID string) bool {
+	var ok bool
+	check(q.row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=$1 AND owner=$2)", assetID, q.user.ID).Scan(&ok))
+	return ok
+}
+
+func (q *request) syncTarget() {
+	q.login()
+	p := q.owned(q.r.PathValue("slug"))
+	require(p.Kind == "group", "仅群活码支持目标同步")
+	q.need("group:update")
+	var in targetSyncInput
+	decode(q.r, &in)
+	in.TargetID = strings.TrimSpace(in.TargetID)
+	in.ExternalKey = strings.TrimSpace(in.ExternalKey)
+	require(in.TargetID != "" || in.ExternalKey != "", "请提供目标编号或外部群标识")
+	require(len(in.TargetID) <= 64 && len(in.ExternalKey) <= 256, "目标标识长度超出限制")
+	if in.MemberCount != nil {
+		require(*in.MemberCount >= 0 && *in.MemberCount <= 100000, "群人数取值无效")
+	}
+	if in.MemberLimit != nil {
+		require(*in.MemberLimit >= 0 && *in.MemberLimit <= 100000, "群人数上限取值无效")
+	}
+	if in.QRExpiresAt != nil {
+		require(*in.QRExpiresAt >= 0, "二维码到期时间无效")
+	}
+	if in.QRNote != nil {
+		require(len(*in.QRNote) <= 500, "有效期说明过长")
+	}
+	if in.Label != nil {
+		require(len(*in.Label) <= 500, "目标名称过长")
+	}
+	if in.Group != nil {
+		require(utf8.RuneCountInString(strings.TrimSpace(*in.Group)) <= 40, "分组名称不能超过 40 字")
+	}
+	if in.QRImageHash != nil {
+		h := strings.TrimSpace(*in.QRImageHash)
+		require(len(h) <= 128, "图片哈希长度无效")
+	}
+	var qrURL string
+	if in.QRURL != nil {
+		qrURL = strings.TrimSpace(*in.QRURL)
+		require(qrURL == "" || httpURL(qrURL), "二维码链接格式无效")
+	}
+	hasImagePayload := in.QRImageBase64 != nil && strings.TrimSpace(*in.QRImageBase64) != ""
+	hasURLPayload := qrURL != ""
+
+	idx := -1
+	if in.TargetID != "" {
+		idx = slices.IndexFunc(p.Targets, func(t Target) bool { return t.ID == in.TargetID })
+		if idx < 0 {
+			fail(404, "目标不存在")
+		}
+	} else {
+		idx = slices.IndexFunc(p.Targets, func(t Target) bool { return t.ExternalKey == in.ExternalKey })
+	}
+
+	created := false
+	if idx < 0 {
+		if !in.CreateIfMissing {
+			fail(404, "未找到匹配的目标")
+		}
+		require(len(p.Targets) < 100, "目标数量已达上限")
+		require(hasImagePayload || hasURLPayload, "新增目标需要提供二维码图片或链接")
+		groupName := ""
+		if in.Group != nil {
+			groupName = strings.TrimSpace(*in.Group)
+		}
+		if p.Tabs {
+			require(groupName != "", "开启分组标签页后，新增目标必须指定分组名称")
+		}
+		p.Targets = append(p.Targets, Target{
+			ID:          token(8),
+			Group:       groupName,
+			ExternalKey: in.ExternalKey,
+			AutoManaged: true,
+		})
+		idx = len(p.Targets) - 1
+		created = true
+	}
+
+	t := &p.Targets[idx]
+	oldImage := t.Image
+	oldAssetID := ""
+	if mediaRE.MatchString(oldImage) {
+		oldAssetID = strings.TrimPrefix(oldImage, "/media/")
+	}
+	hasLiveAsset := oldAssetID != "" && q.assetExists(oldAssetID)
+	prevMembers := t.MemberCount
+	prevLimit := t.MemberLimit
+
+	imageChanged := false
+	needImageUpload := false
+	now := q.unix()
+
+	switch {
+	case hasImagePayload:
+		raw, mime, ext, ok := decodeSyncImage(*in.QRImageBase64)
+		require(ok, "二维码图片格式无效或超出限制（支持 5 MB 内 JPG/PNG/GIF）")
+		sha := digestBytes(raw)
+		if !created && hasLiveAsset && t.QRImageHash == sha {
+			if qrURL != "" {
+				t.QRSourceURL = qrURL
+			}
+		} else {
+			q.allow("assets")
+			q.need("assets:upload")
+			newID := token(16)
+			q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+ext, mime, raw)
+			t.Image = "/media/" + newID
+			t.QRImageHash = sha
+			t.QRUpdatedAt = now
+			if qrURL != "" {
+				t.QRSourceURL = qrURL
+			}
+			imageChanged = true
+		}
+	case hasURLPayload:
+		if !created && hasLiveAsset && t.QRSourceURL == qrURL {
+			// Unchanged source URL with live asset; skip regeneration.
+		} else {
+			q.allow("assets")
+			q.need("assets:upload")
+			png, err := qrcode.Encode(qrURL, qrcode.Medium, 480)
+			require(err == nil, "二维码链接过长，无法生成图片")
+			sha := digestBytes(png)
+			newID := token(16)
+			q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+".png", "image/png", png)
+			t.Image = "/media/" + newID
+			t.QRSourceURL = qrURL
+			t.QRImageHash = sha
+			t.QRUpdatedAt = now
+			imageChanged = true
+		}
+	default:
+		if in.QRImageHash != nil {
+			wantHash := strings.TrimSpace(*in.QRImageHash)
+			if wantHash != "" && (!hasLiveAsset || t.QRImageHash != wantHash) {
+				needImageUpload = true
+			}
+		}
+	}
+
+	if in.ExternalKey != "" {
+		t.ExternalKey = in.ExternalKey
+	}
+	if in.Label != nil {
+		label := strings.TrimSpace(*in.Label)
+		if label != "" {
+			t.Label = label
+		}
+	}
+	if in.Group != nil {
+		groupName := strings.TrimSpace(*in.Group)
+		if p.Tabs {
+			require(groupName != "", "开启分组标签页后，分组名称不能为空")
+		}
+		t.Group = groupName
+	}
+	if in.MemberLimit != nil {
+		t.MemberLimit = *in.MemberLimit
+	}
+	if in.MemberCount != nil {
+		t.MemberCount = *in.MemberCount
+		t.MemberUpdatedAt = now
+	}
+	if in.QRNote != nil {
+		t.QRNote = strings.TrimSpace(*in.QRNote)
+	}
+	if in.QRExpiresAt != nil {
+		t.QRExpiresAt = *in.QRExpiresAt
+	}
+	t.AutoManaged = true
+
+	// Store clean project payload without computed fields.
+	stored := p
+	stored.Hits, stored.Today, stored.Actions = 0, 0, 0
+	stored.URL = ""
+	stored.ProjectID = 0
+	for i := range stored.Targets {
+		stored.Targets[i].Hits, stored.Targets[i].Actions = 0, 0
+	}
+	require(len(encode(stored)) <= 256<<10, "项目内容过长，请减少目标或缩短文案")
+	q.update(stored)
+
+	deletedOldAsset := ""
+	cleanupOld := in.CleanupOldAsset == nil || *in.CleanupOldAsset
+	if cleanupOld && imageChanged && oldAssetID != "" && oldImage != t.Image {
+		var used bool
+		check(q.row(`SELECT EXISTS(SELECT 1 FROM projects WHERE owner=$1 AND (
+			data->>'Cover'=$2 OR EXISTS(
+				SELECT 1 FROM jsonb_array_elements(COALESCE(data->'Targets','[]'::jsonb)) AS item WHERE item->>'Image'=$2
+			)
+		))`, q.user.ID, oldImage).Scan(&used))
+		if !used {
+			res := q.exec("DELETE FROM assets WHERE id=$1 AND owner=$2", oldAssetID, q.user.ID)
+			if n, _ := res.RowsAffected(); n > 0 {
+				deletedOldAsset = oldAssetID
+			}
+		}
+	}
+
+	updated := q.load(p.Slug)
+	var synced Target
+	for _, item := range updated.Targets {
+		if item.ID == t.ID {
+			synced = item
+			break
+		}
+	}
+	reachedMemberLimit := in.MemberCount != nil &&
+		synced.MemberLimit > 0 &&
+		synced.MemberCount >= synced.MemberLimit &&
+		(prevLimit == 0 || prevMembers < prevLimit)
+
+	q.auditTarget = updated.Slug + "/" + synced.ID
+	q.send(object{
+		"Slug":               updated.Slug,
+		"ProjectID":          updated.ProjectID,
+		"Version":            updated.Version,
+		"Target":             synced,
+		"Created":            created,
+		"ImageChanged":       imageChanged,
+		"NeedImageUpload":    needImageUpload,
+		"DeletedOldAsset":    deletedOldAsset,
+		"ReachedMemberLimit": reachedMemberLimit,
+	})
+	if updated.Notify && reachedMemberLimit {
+		notifyAsync(updated.Title)
+	}
 }

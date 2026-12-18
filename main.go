@@ -365,6 +365,8 @@ func (a *app) routes() http.Handler {
 			max := int64(2 << 20)
 			if r.URL.Path == "/api/assets" {
 				max = 32 << 20
+			} else if strings.HasSuffix(r.URL.Path, "/targets/sync") {
+				max = 8 << 20
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, max)
 			// Finish reading bounded inputs before opening the database transaction.
@@ -399,6 +401,7 @@ func (a *app) routes() http.Handler {
 	handle("GET /api/projects/{slug}", (*request).details)
 	handle("PUT /api/projects/{slug}", (*request).save)
 	handle("DELETE /api/projects/{slug}", (*request).remove)
+	handle("POST /api/projects/{slug}/targets/sync", (*request).syncTarget)
 	handle("POST /api/projects/{slug}/{op}", (*request).action)
 	handle("GET /api/stats", (*request).stats)
 	handle("GET /api/visits", (*request).visits)

@@ -586,14 +586,15 @@ func dispatchSingleRPC(ctx context.Context, internal http.Handler, principal mcp
 }
 
 type mcpTargetInput struct {
-	ID       string `json:"id"`
-	Label    string `json:"label"`
-	Group    string `json:"group"`
-	URL      string `json:"url"`
-	Image    string `json:"image"`
-	Device   string `json:"device"`
-	Disabled bool   `json:"disabled"`
-	Limit    int    `json:"limit"`
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Group       string `json:"group"`
+	URL         string `json:"url"`
+	Image       string `json:"image"`
+	Device      string `json:"device"`
+	Disabled    bool   `json:"disabled"`
+	Limit       int    `json:"limit"`
+	MemberLimit int    `json:"member_limit"`
 }
 
 func toGoTargets(in []mcpTargetInput) []Target {
@@ -603,72 +604,75 @@ func toGoTargets(in []mcpTargetInput) []Target {
 	out := make([]Target, len(in))
 	for i, t := range in {
 		out[i] = Target{
-			ID:       t.ID,
-			Label:    t.Label,
-			Group:    t.Group,
-			URL:      t.URL,
-			Image:    t.Image,
-			Device:   t.Device,
-			Disabled: t.Disabled,
-			Limit:    t.Limit,
+			ID:          t.ID,
+			Label:       t.Label,
+			Group:       t.Group,
+			URL:         t.URL,
+			Image:       t.Image,
+			Device:      t.Device,
+			Disabled:    t.Disabled,
+			Limit:       t.Limit,
+			MemberLimit: t.MemberLimit,
 		}
 	}
 	return out
 }
 
 type mcpProjectInput struct {
-	Kind      string           `json:"kind"`
-	Title     string           `json:"title"`
-	Slug      string           `json:"slug"`
-	Note      string           `json:"note"`
-	Mode      string           `json:"mode"`
-	Audience  string           `json:"audience"`
-	Fallback  string           `json:"fallback"`
-	Merge     string           `json:"merge"`
-	Hours     string           `json:"hours"`
-	Cover     string           `json:"cover"`
-	Domain    string           `json:"domain"`
-	Entry     string           `json:"entry"`
-	Landing   string           `json:"landing"`
-	Pool      []string         `json:"pool"`
-	Blocked   []string         `json:"blocked"`
-	Disabled  bool             `json:"disabled"`
-	Sticky    bool             `json:"sticky"`
-	Notify    bool             `json:"notify"`
-	Tabs      bool             `json:"tabs"`
-	Expires   int64            `json:"expires"`
-	Limit     int              `json:"limit"`
-	Version   int              `json:"version"`
-	ProjectID int              `json:"project_id"`
-	Targets   []mcpTargetInput `json:"targets"`
+	Kind            string           `json:"kind"`
+	Title           string           `json:"title"`
+	Slug            string           `json:"slug"`
+	Note            string           `json:"note"`
+	Mode            string           `json:"mode"`
+	Audience        string           `json:"audience"`
+	Fallback        string           `json:"fallback"`
+	Merge           string           `json:"merge"`
+	Hours           string           `json:"hours"`
+	Cover           string           `json:"cover"`
+	Domain          string           `json:"domain"`
+	Entry           string           `json:"entry"`
+	Landing         string           `json:"landing"`
+	Pool            []string         `json:"pool"`
+	Blocked         []string         `json:"blocked"`
+	Disabled        bool             `json:"disabled"`
+	Sticky          bool             `json:"sticky"`
+	Notify          bool             `json:"notify"`
+	Tabs            bool             `json:"tabs"`
+	ShowMemberCount bool             `json:"show_member_count"`
+	Expires         int64            `json:"expires"`
+	Limit           int              `json:"limit"`
+	Version         int              `json:"version"`
+	ProjectID       int              `json:"project_id"`
+	Targets         []mcpTargetInput `json:"targets"`
 }
 
 func (in mcpProjectInput) toProject() Project {
 	return Project{
-		Kind:      in.Kind,
-		Title:     in.Title,
-		Slug:      in.Slug,
-		Note:      in.Note,
-		Mode:      in.Mode,
-		Audience:  in.Audience,
-		Fallback:  in.Fallback,
-		Merge:     in.Merge,
-		Hours:     in.Hours,
-		Cover:     in.Cover,
-		Domain:    in.Domain,
-		Entry:     in.Entry,
-		Landing:   in.Landing,
-		Pool:      in.Pool,
-		Blocked:   in.Blocked,
-		Disabled:  in.Disabled,
-		Sticky:    in.Sticky,
-		Notify:    in.Notify,
-		Tabs:      in.Tabs,
-		Expires:   in.Expires,
-		Limit:     in.Limit,
-		Version:   in.Version,
-		ProjectID: in.ProjectID,
-		Targets:   toGoTargets(in.Targets),
+		Kind:            in.Kind,
+		Title:           in.Title,
+		Slug:            in.Slug,
+		Note:            in.Note,
+		Mode:            in.Mode,
+		Audience:        in.Audience,
+		Fallback:        in.Fallback,
+		Merge:           in.Merge,
+		Hours:           in.Hours,
+		Cover:           in.Cover,
+		Domain:          in.Domain,
+		Entry:           in.Entry,
+		Landing:         in.Landing,
+		Pool:            in.Pool,
+		Blocked:         in.Blocked,
+		Disabled:        in.Disabled,
+		Sticky:          in.Sticky,
+		Notify:          in.Notify,
+		Tabs:            in.Tabs,
+		ShowMemberCount: in.ShowMemberCount,
+		Expires:         in.Expires,
+		Limit:           in.Limit,
+		Version:         in.Version,
+		ProjectID:       in.ProjectID,
+		Targets:         toGoTargets(in.Targets),
 	}
 }
 
@@ -695,8 +699,9 @@ func targetArraySchema() map[string]any {
 			"url":      map[string]any{"type": "string", "description": "目标网址（http/https）"},
 			"image":    map[string]any{"type": "string", "description": "二维码图片地址或 /media/... 素材路径"},
 			"device":   map[string]any{"type": "string", "enum": []string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}, "description": "设备分流规则"},
-			"disabled": map[string]any{"type": "boolean", "description": "是否停用此目标"},
-			"limit":    map[string]any{"type": "integer", "minimum": 0, "description": "展示次数阈值（0 表示不限）"},
+			"disabled":     map[string]any{"type": "boolean", "description": "是否停用此目标"},
+			"limit":        map[string]any{"type": "integer", "minimum": 0, "description": "展示次数阈值（0 表示不限）"},
+			"member_limit": map[string]any{"type": "integer", "minimum": 0, "description": "群人数上限（仅群活码有效，0 表示不按人数切群）"},
 		}),
 	}
 }
@@ -719,8 +724,9 @@ func projectPropsSchema(includeSlug, includeKind, includeRevision bool) map[stri
 		"disabled": map[string]any{"type": "boolean", "description": "是否停用项目"},
 		"sticky":   map[string]any{"type": "boolean", "description": "开启 7 天同浏览器固定目标去重"},
 		"notify":   map[string]any{"type": "boolean", "description": "达到阈值时触发通知"},
-		"tabs":     map[string]any{"type": "boolean", "description": "开启分组标签页展示（仅 group 和 service 支持，按目标 group 分组切换）"},
-		"expires":  map[string]any{"type": "integer", "minimum": 0, "description": "到期时间戳（Unix 秒，0 表示长期有效）"},
+		"tabs":              map[string]any{"type": "boolean", "description": "开启分组标签页展示（仅 group 和 service 支持，按目标 group 分组切换）"},
+		"show_member_count": map[string]any{"type": "boolean", "description": "是否在公开落地页展示当前群人数（仅 group 支持，默认关闭）"},
+		"expires":           map[string]any{"type": "integer", "minimum": 0, "description": "到期时间戳（Unix 秒，0 表示长期有效）"},
 		"limit":    map[string]any{"type": "integer", "minimum": 0, "description": "总访问上限（0 表示不限）"},
 		"targets":  targetArraySchema(),
 	}
@@ -894,6 +900,69 @@ func buildMCPTools() []mcpTool {
 				p := in.toProject()
 				p.Slug = ""
 				status, body := invokeJSON(c, http.MethodPut, "/api/projects/"+escSlug, p)
+				return mcpAPIResult(status, body), nil
+			},
+		},
+		{
+			Name:        "sync_group_target",
+			Description: "原子同步群活码单个子目标的二维码图片/链接与真实群人数，支持自动回收旧素材与按人数上限切群。",
+			InputSchema: objSchema(map[string]any{
+				"slug":              map[string]any{"type": "string", "description": "群活码项目短码"},
+				"target_id":         map[string]any{"type": "string", "description": "已有目标 ID（与 external_key 二选一）"},
+				"external_key":      map[string]any{"type": "string", "description": "外部群标识（如 xxx@chatroom）"},
+				"create_if_missing": map[string]any{"type": "boolean", "description": "未匹配到目标时是否自动追加新子目标"},
+				"label":             map[string]any{"type": "string", "description": "可选，同步目标名称"},
+				"group":             map[string]any{"type": "string", "description": "可选，分组标签名称"},
+				"member_count":      map[string]any{"type": "integer", "minimum": 0, "description": "当前真实群人数"},
+				"member_limit":      map[string]any{"type": "integer", "minimum": 0, "description": "群人数上限（0 表示不按人数切群）"},
+				"qr_image_base64":   map[string]any{"type": "string", "description": "群二维码图片 base64（JPG/PNG/GIF）"},
+				"qr_url":            map[string]any{"type": "string", "description": "群二维码短链（未提供图片时服务端自动生成二维码 PNG）"},
+				"qr_image_hash":     map[string]any{"type": "string", "description": "可选，图片 SHA-256，用于判重免重传"},
+				"qr_note":           map[string]any{"type": "string", "description": "可选，二维码有效期说明"},
+				"qr_expires_at":     map[string]any{"type": "integer", "minimum": 0, "description": "可选，二维码预计过期时间戳（Unix 秒）"},
+				"cleanup_old_asset": map[string]any{"type": "boolean", "description": "替换二维码后是否自动删除未被引用的旧素材（默认 true）"},
+			}, "slug"),
+			AllScopes: []string{"group:update"},
+			Run: func(c mcpCallContext, raw json.RawMessage) (any, *rpcError) {
+				var in struct {
+					Slug            string  `json:"slug"`
+					TargetID        string  `json:"target_id"`
+					ExternalKey     string  `json:"external_key"`
+					CreateIfMissing bool    `json:"create_if_missing"`
+					Label           *string `json:"label"`
+					Group           *string `json:"group"`
+					MemberCount     *int    `json:"member_count"`
+					MemberLimit     *int    `json:"member_limit"`
+					QRImageBase64   *string `json:"qr_image_base64"`
+					QRURL           *string `json:"qr_url"`
+					QRImageHash     *string `json:"qr_image_hash"`
+					QRNote          *string `json:"qr_note"`
+					QRExpiresAt     *int64  `json:"qr_expires_at"`
+					CleanupOldAsset *bool   `json:"cleanup_old_asset"`
+				}
+				if err := decodeToolArgs(raw, &in); err != nil {
+					return nil, err
+				}
+				escSlug, rpcErr := validatePathSeg(in.Slug, "短码")
+				if rpcErr != nil {
+					return nil, rpcErr
+				}
+				payload := targetSyncInput{
+					TargetID:        in.TargetID,
+					ExternalKey:     in.ExternalKey,
+					CreateIfMissing: in.CreateIfMissing,
+					Label:           in.Label,
+					Group:           in.Group,
+					MemberCount:     in.MemberCount,
+					MemberLimit:     in.MemberLimit,
+					QRImageBase64:   in.QRImageBase64,
+					QRURL:           in.QRURL,
+					QRImageHash:     in.QRImageHash,
+					QRNote:          in.QRNote,
+					QRExpiresAt:     in.QRExpiresAt,
+					CleanupOldAsset: in.CleanupOldAsset,
+				}
+				status, body := invokeJSON(c, http.MethodPost, "/api/projects/"+escSlug+"/targets/sync", payload)
 				return mcpAPIResult(status, body), nil
 			},
 		},

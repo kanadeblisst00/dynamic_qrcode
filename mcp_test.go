@@ -50,8 +50,8 @@ func TestMCPHTTPProtocolGuards(t *testing.T) {
 }
 
 func TestMCPToolCatalogAndFiltering(t *testing.T) {
-	if len(mcpTools) != 33 {
-		t.Fatalf("expected 33 MCP tools, got %d", len(mcpTools))
+	if len(mcpTools) != 34 {
+		t.Fatalf("expected 34 MCP tools, got %d", len(mcpTools))
 	}
 	seen := make(map[string]bool, len(mcpTools))
 	for _, tool := range mcpTools {

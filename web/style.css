@@ -1908,6 +1908,16 @@ pre {
   font-size: 13px;
   color: var(--muted);
 }
+.member-badge {
+  display: inline-block;
+  margin: 6px auto 2px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  background: var(--hero-pill-bg);
+  border: 1px solid var(--hero-pill-line);
+  color: var(--hero-pill-ink);
+}
 .paper .cover {
   max-height: 30vh;
   object-fit: contain;

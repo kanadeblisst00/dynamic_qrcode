@@ -117,6 +117,9 @@ func chooseFrom(targets []Target, mode, device string, cursor int, previous stri
 		if mode == "device" && t.Device != "" && t.Device != device {
 			continue
 		}
+		if t.MemberLimit > 0 && t.MemberCount >= t.MemberLimit {
+			continue
+		}
 		if previous != "" && previous == t.ID {
 			return t, true, true
 		}

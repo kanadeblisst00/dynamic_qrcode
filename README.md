@@ -151,6 +151,7 @@ curl -fsS http://127.0.0.1:8080/api/projects \
 | `POST /api/batch` | 提交 1 至 100 个短网址对象组成的数组，任一失败整批回滚。 |
 | `GET /api/projects/{slug}` | 返回 `Project` 与 `Visits`（含 `IP`、`Province`、`City`、`Device`、`App`、`Campaign`、`Target`、`Count`、`Last`）。 |
 | `PUT /api/projects/{slug}` | 提交修改后的完整 `Project`，保留 `ProjectID`、`Version` 和已有目标的 `ID`。版本冲突返回 409，应重新读取后合并修改。 |
+| `POST /api/projects/{slug}/targets/sync` | 群活码单目标原子同步（需要 `group:update`，替换图片时另需 `assets:upload`）。支持按 `TargetID` 或 `ExternalKey` 定位目标（可选 `CreateIfMissing` 自动追加），一次完成真实群人数 `MemberCount` / 上限 `MemberLimit` 更新、二维码图片上传或 URL 自动生成、哈希判重与旧素材回收。 |
 | `POST /api/projects/{slug}/status` | 发送 `{"Disabled":true}` 停用，发送 `{"Disabled":false}` 重新启用。缺少布尔值会返回 400。 |
 | `POST /api/projects/{slug}/reset` | 发送 `{}` 清空项目访问统计，或发送 `{"Target":"目标 ID"}` 重置单个目标。无效目标、`null` 或其他操作的字段会返回 400。 |
 | `DELETE /api/projects/{slug}` | 永久删除所属项目和关联数据。 |
@@ -161,7 +162,7 @@ curl -fsS http://127.0.0.1:8080/api/projects \
 系统内置 MCP（Model Context Protocol）服务，支持 **Streamable HTTP** 与 **Stdio** 两种接入方式，均复用「开放 API」创建的 Bearer 密钥。
 
 - **鉴权与安全边界**：MCP 请求与开放 API 共用同一套模块权限、API 密钥 `Scopes`、IP 白名单、有效期及父子密钥约束。`initialize`、`ping` 与 `tools/list` 不消耗密钥额度，只有实际调用 `tools/call` 时才会扣减额度并在 `api_audit` 记录以 `MCP <tool_name>` 命名的审计日志。
-- **工具过滤**：`tools/list` 仅返回当前密钥与账号权限允许的工具（共 33 个工具覆盖账号、项目、二维码、统计、访问日志、素材、子密钥、审计及管理员接口）。
+- **工具过滤**：`tools/list` 仅返回当前密钥与账号权限允许的工具（共 34 个工具覆盖账号、项目、群活码单目标同步、二维码、统计、访问日志、素材、子密钥、审计及管理员接口）。
 
 ### 1. Streamable HTTP 接入
 
