@@ -53,9 +53,13 @@ type object map[string]any
 type problem struct {
 	status  int
 	message string
+	code    string
 }
 
-func fail(status int, msg string) { panic(problem{status, msg}) }
+func fail(status int, msg string) { panic(problem{status: status, message: msg}) }
+func failCode(status int, code, msg string) {
+	panic(problem{status: status, message: msg, code: code})
+}
 func require(ok bool, msg string) {
 	if !ok {
 		fail(400, msg)
@@ -250,6 +254,7 @@ type request struct {
 	settings    Settings
 	nowTime     time.Time
 	apiKey      bool
+	skipAudit   bool
 	keyHash     string
 	scopes      []string
 	auditTarget string
@@ -305,7 +310,7 @@ func (q *request) begin() {
 	check(json.Unmarshal([]byte(raw), &q.settings))
 }
 func (q *request) commit() {
-	if q.apiKey || q.r.URL.Path == "/api/keys" && q.r.Method != "GET" {
+	if !q.skipAudit && (q.apiKey || q.r.URL.Path == "/api/keys" && q.r.Method != "GET") {
 		id := "console"
 		if q.apiKey {
 			id = q.keyHash[:16]
@@ -402,7 +407,13 @@ func (a *app) routes() http.Handler {
 	handle("PUT /api/projects/{slug}", (*request).save)
 	handle("DELETE /api/projects/{slug}", (*request).remove)
 	handle("POST /api/projects/{slug}/targets/sync", (*request).syncTarget)
+	handle("POST /api/projects/{slug}/sync/auto-create/claim", (*request).syncAutoCreateClaim)
+	handle("POST /api/projects/{slug}/sync/auto-create/release", (*request).syncAutoCreateRelease)
 	handle("POST /api/projects/{slug}/{op}", (*request).action)
+	handle("POST /api/sync/poll", (*request).syncPoll)
+	handle("POST /api/sync/yield", (*request).syncYield)
+	handle("GET /api/sync/status", (*request).syncStatus)
+	handle("DELETE /api/sync/workers/{id}", (*request).deleteSyncWorker)
 	handle("GET /api/stats", (*request).stats)
 	handle("GET /api/visits", (*request).visits)
 	handle("GET /api/assets", (*request).assets)
@@ -426,13 +437,22 @@ func (a *app) routes() http.Handler {
 }
 
 func (a *app) startCleanupLoop(ctx context.Context) {
-	ticker := time.NewTicker(15 * time.Minute)
-	defer ticker.Stop()
+	cleanupTicker := time.NewTicker(15 * time.Minute)
+	syncTicker := time.NewTicker(time.Minute)
+	defer cleanupTicker.Stop()
+	defer syncTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-syncTicker.C:
+			if a == nil || a.db == nil {
+				continue
+			}
+			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			a.runSyncMaintenance(cctx)
+			cancel()
+		case <-cleanupTicker.C:
 			if a == nil || a.db == nil {
 				continue
 			}
@@ -568,12 +588,16 @@ func (a *app) wrapRecovery(next http.Handler) http.Handler {
 				p, ok := x.(problem)
 				if !ok {
 					log.Printf("request failure %s %s: %v", r.Method, r.Pattern, x)
-					p = problem{500, "服务处理失败，请查看运行日志"}
+					p = problem{status: 500, message: "服务处理失败，请查看运行日志"}
 				}
 				if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" || r.Method != "GET" {
 					h.Set("Content-Type", "application/json; charset=utf-8")
 					w.WriteHeader(p.status)
-					_ = json.NewEncoder(w).Encode(object{"error": p.message})
+					errBody := object{"error": p.message}
+					if p.code != "" {
+						errBody["code"] = p.code
+					}
+					_ = json.NewEncoder(w).Encode(errBody)
 				} else {
 					renderError(w, p)
 				}

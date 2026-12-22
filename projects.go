@@ -27,6 +27,8 @@ type Target struct {
 	MemberCount                          int    `json:",omitempty"`
 	MemberLimit                          int    `json:",omitempty"`
 	MemberUpdatedAt                      int64  `json:",omitempty"`
+	MemberSource                         string `json:",omitempty"`
+	SyncedBy                             string `json:",omitempty"`
 	QRUpdatedAt                          int64  `json:",omitempty"`
 	QRExpiresAt                          int64  `json:",omitempty"`
 	QRNote                               string `json:",omitempty"`
@@ -189,12 +191,14 @@ func (q *request) validate(p *Project, old Project) {
 			require(t.Group != "", "开启分组标签页后，请为每个目标填写分组名称")
 		}
 		require(t.Limit >= 0 && t.MemberLimit >= 0 && t.MemberCount >= 0 && len(t.Label) <= 500, "请检查目标内容及阈值")
-		require(len(t.QRNote) <= 500 && len(t.ExternalKey) <= 256 && len(t.QRImageHash) <= 128, "请检查群活码同步字段")
+		require(len(t.QRNote) <= 500 && len(t.ExternalKey) <= 256 && len(t.QRImageHash) <= 128 && len(t.SyncedBy) <= 128, "请检查群活码同步字段")
+		require(t.MemberSource == "" || t.MemberSource == "memory" || t.MemberSource == "database", "群人数来源字段无效")
 		require(t.QRSourceURL == "" || httpURL(t.QRSourceURL), "群二维码原始链接格式无效")
 		require(t.MemberUpdatedAt >= 0 && t.QRUpdatedAt >= 0 && t.QRExpiresAt >= 0, "同步时间戳无效")
 		if p.Kind != "group" {
 			t.MemberCount, t.MemberLimit = 0, 0
 			t.MemberUpdatedAt, t.QRUpdatedAt, t.QRExpiresAt = 0, 0, 0
+			t.MemberSource, t.SyncedBy = "", ""
 			t.QRNote, t.QRSourceURL, t.QRImageHash, t.ExternalKey = "", "", "", ""
 			t.AutoManaged = false
 		} else if prev != nil {
@@ -202,6 +206,12 @@ func (q *request) validate(p *Project, old Project) {
 			if t.MemberCount == 0 && t.MemberUpdatedAt == 0 && prev.MemberUpdatedAt > 0 {
 				t.MemberCount = prev.MemberCount
 				t.MemberUpdatedAt = prev.MemberUpdatedAt
+				if t.MemberSource == "" {
+					t.MemberSource = prev.MemberSource
+				}
+			}
+			if t.SyncedBy == "" {
+				t.SyncedBy = prev.SyncedBy
 			}
 			if t.ExternalKey == "" {
 				t.ExternalKey = prev.ExternalKey
@@ -549,19 +559,26 @@ func (q *request) batchDeleteProjects() {
 }
 
 type targetSyncInput struct {
-	TargetID        string  `json:"TargetID"`
-	ExternalKey     string  `json:"ExternalKey"`
-	CreateIfMissing bool    `json:"CreateIfMissing"`
-	Label           *string `json:"Label"`
-	Group           *string `json:"Group"`
-	MemberCount     *int    `json:"MemberCount"`
-	MemberLimit     *int    `json:"MemberLimit"`
-	QRImageBase64   *string `json:"QRImageBase64"`
-	QRURL           *string `json:"QRURL"`
-	QRImageHash     *string `json:"QRImageHash"`
-	QRNote          *string `json:"QRNote"`
-	QRExpiresAt     *int64  `json:"QRExpiresAt"`
-	CleanupOldAsset *bool   `json:"CleanupOldAsset"`
+	TargetID             string  `json:"TargetID"`
+	ExternalKey          string  `json:"ExternalKey"`
+	CreateIfMissing      bool    `json:"CreateIfMissing"`
+	Label                *string `json:"Label"`
+	Group                *string `json:"Group"`
+	MemberCount          *int    `json:"MemberCount"`
+	MemberLimit          *int    `json:"MemberLimit"`
+	MemberSource         string  `json:"MemberSource"`
+	QRImageBase64        *string `json:"QRImageBase64"`
+	QRURL                *string `json:"QRURL"`
+	QRImageHash          *string `json:"QRImageHash"`
+	QRNote               *string `json:"QRNote"`
+	QRExpiresAt          *int64  `json:"QRExpiresAt"`
+	CleanupOldAsset      *bool   `json:"CleanupOldAsset"`
+	AssetGraceSeconds    *int    `json:"AssetGraceSeconds"`
+	WorkerID             string  `json:"WorkerID"`
+	LeaseEpoch           *int64  `json:"LeaseEpoch"`
+	LeaseToken           string  `json:"LeaseToken"`
+	AutoCreateClaimToken string  `json:"AutoCreateClaimToken"`
+	AutoCreateGroupName  *string `json:"AutoCreateGroupName"`
 }
 
 func digestBytes(b []byte) string {
@@ -628,8 +645,17 @@ func (q *request) syncTarget() {
 	decode(q.r, &in)
 	in.TargetID = strings.TrimSpace(in.TargetID)
 	in.ExternalKey = strings.TrimSpace(in.ExternalKey)
+	in.MemberSource = strings.TrimSpace(in.MemberSource)
+	in.WorkerID = strings.TrimSpace(in.WorkerID)
+	in.LeaseToken = strings.TrimSpace(in.LeaseToken)
+	in.AutoCreateClaimToken = strings.TrimSpace(in.AutoCreateClaimToken)
 	require(in.TargetID != "" || in.ExternalKey != "", "请提供目标编号或外部群标识")
 	require(len(in.TargetID) <= 64 && len(in.ExternalKey) <= 256, "目标标识长度超出限制")
+	require(in.MemberSource == "" || in.MemberSource == "memory" || in.MemberSource == "database", "群人数来源取值无效")
+	require(len(in.LeaseToken) <= 128 && len(in.AutoCreateClaimToken) <= 128, "同步令牌格式无效")
+	if in.AssetGraceSeconds != nil {
+		require(*in.AssetGraceSeconds >= 0 && *in.AssetGraceSeconds <= syncMaxAssetGraceSeconds, "旧素材宽限回收时间无效")
+	}
 	if in.MemberCount != nil {
 		require(*in.MemberCount >= 0 && *in.MemberCount <= 100000, "群人数取值无效")
 	}
@@ -659,6 +685,9 @@ func (q *request) syncTarget() {
 	}
 	hasImagePayload := in.QRImageBase64 != nil && strings.TrimSpace(*in.QRImageBase64) != ""
 	hasURLPayload := qrURL != ""
+
+	now := q.unix()
+	workerDisplay := q.verifySyncTargetLease(p, in, now)
 
 	idx := -1
 	if in.TargetID != "" {
@@ -706,7 +735,6 @@ func (q *request) syncTarget() {
 
 	imageChanged := false
 	needImageUpload := false
-	now := q.unix()
 
 	switch {
 	case hasImagePayload:
@@ -775,9 +803,29 @@ func (q *request) syncTarget() {
 	if in.MemberLimit != nil {
 		t.MemberLimit = *in.MemberLimit
 	}
+	memberCountIgnored := false
+	syncWarning := ""
 	if in.MemberCount != nil {
-		t.MemberCount = *in.MemberCount
-		t.MemberUpdatedAt = now
+		staleDBDowngrade := in.MemberSource == "database" &&
+			t.MemberUpdatedAt > 0 &&
+			t.MemberSource != "database" &&
+			t.MemberLimit > 0 &&
+			t.MemberCount >= t.MemberLimit &&
+			now-t.MemberUpdatedAt <= 3600 &&
+			*in.MemberCount < t.MemberCount
+		if staleDBDowngrade {
+			memberCountIgnored = true
+			syncWarning = "已忽略来自本地数据库缓存的较低群人数，避免将近期已满群误判为未满"
+		} else {
+			t.MemberCount = *in.MemberCount
+			t.MemberUpdatedAt = now
+			if in.MemberSource != "" {
+				t.MemberSource = in.MemberSource
+			}
+		}
+	}
+	if workerDisplay != "" {
+		t.SyncedBy = workerDisplay
 	}
 	if in.QRNote != nil {
 		t.QRNote = strings.TrimSpace(*in.QRNote)
@@ -798,8 +846,15 @@ func (q *request) syncTarget() {
 	require(len(encode(stored)) <= 256<<10, "项目内容过长，请减少目标或缩短文案")
 	q.update(stored)
 
+	autoCommitted, autoNextIdx, autoCreatedCnt := q.commitAutoCreateInSync(p, in, t.ID, now)
+
 	deletedOldAsset := ""
+	retiredOldAsset := ""
 	cleanupOld := in.CleanupOldAsset == nil || *in.CleanupOldAsset
+	graceSecs := 0
+	if in.AssetGraceSeconds != nil {
+		graceSecs = *in.AssetGraceSeconds
+	}
 	if cleanupOld && imageChanged && oldAssetID != "" && oldImage != t.Image {
 		var used bool
 		check(q.row(`SELECT EXISTS(SELECT 1 FROM projects WHERE owner=$1 AND (
@@ -808,9 +863,16 @@ func (q *request) syncTarget() {
 			)
 		))`, q.user.ID, oldImage).Scan(&used))
 		if !used {
-			res := q.exec("DELETE FROM assets WHERE id=$1 AND owner=$2", oldAssetID, q.user.ID)
-			if n, _ := res.RowsAffected(); n > 0 {
-				deletedOldAsset = oldAssetID
+			if graceSecs > 0 {
+				q.exec(`INSERT INTO retired_assets(asset_id,owner,delete_at) VALUES($1,$2,$3)
+					ON CONFLICT (asset_id) DO UPDATE SET delete_at=LEAST(retired_assets.delete_at, excluded.delete_at)`,
+					oldAssetID, q.user.ID, now+int64(graceSecs))
+				retiredOldAsset = oldAssetID
+			} else {
+				res := q.exec("DELETE FROM assets WHERE id=$1 AND owner=$2", oldAssetID, q.user.ID)
+				if n, _ := res.RowsAffected(); n > 0 {
+					deletedOldAsset = oldAssetID
+				}
 			}
 		}
 	}
@@ -823,13 +885,14 @@ func (q *request) syncTarget() {
 			break
 		}
 	}
-	reachedMemberLimit := in.MemberCount != nil &&
+	reachedMemberLimit := !memberCountIgnored &&
+		in.MemberCount != nil &&
 		synced.MemberLimit > 0 &&
 		synced.MemberCount >= synced.MemberLimit &&
 		(prevLimit == 0 || prevMembers < prevLimit)
 
 	q.auditTarget = updated.Slug + "/" + synced.ID
-	q.send(object{
+	resp := object{
 		"Slug":               updated.Slug,
 		"ProjectID":          updated.ProjectID,
 		"Version":            updated.Version,
@@ -838,8 +901,19 @@ func (q *request) syncTarget() {
 		"ImageChanged":       imageChanged,
 		"NeedImageUpload":    needImageUpload,
 		"DeletedOldAsset":    deletedOldAsset,
+		"RetiredOldAsset":    retiredOldAsset,
+		"MemberCountIgnored": memberCountIgnored,
 		"ReachedMemberLimit": reachedMemberLimit,
-	})
+	}
+	if syncWarning != "" {
+		resp["Warning"] = syncWarning
+	}
+	if autoCommitted {
+		resp["AutoCreateCommitted"] = true
+		resp["AutoCreateNextIndex"] = autoNextIdx
+		resp["AutoCreateCount"] = autoCreatedCnt
+	}
+	q.send(resp)
 	if updated.Notify && reachedMemberLimit {
 		notifyAsync(updated.Title)
 	}

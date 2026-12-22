@@ -153,7 +153,11 @@ curl -fsS http://127.0.0.1:8080/api/projects \
 | `POST /api/batch` | 提交 1 至 100 个短网址对象组成的数组，任一失败整批回滚。 |
 | `GET /api/projects/{slug}` | 返回 `Project` 与 `Visits`（含 `IP`、`Province`、`City`、`Device`、`App`、`Campaign`、`Target`、`Count`、`Last`）。 |
 | `PUT /api/projects/{slug}` | 提交修改后的完整 `Project`，保留 `ProjectID`、`Version` 和已有目标的 `ID`。版本冲突返回 409，应重新读取后合并修改。 |
-| `POST /api/projects/{slug}/targets/sync` | 群活码单目标原子同步（需要 `group:update`，替换图片时另需 `assets:upload`）。支持按 `TargetID` 或 `ExternalKey` 定位目标（可选 `CreateIfMissing` 自动追加），一次完成真实群人数 `MemberCount` / 上限 `MemberLimit` 更新、二维码图片上传或 URL 自动生成、哈希判重与旧素材回收。 |
+| `POST /api/projects/{slug}/targets/sync` | 群活码单目标原子同步（需要 `group:update`，替换图片时另需 `assets:upload`）。支持按 `TargetID` 或 `ExternalKey` 定位目标（可选 `CreateIfMissing` 自动追加），一次完成真实群人数 `MemberCount` / 上限 `MemberLimit` 更新、二维码图片上传或 URL 自动生成、哈希判重与旧素材回收；多插件协同场景支持可选的 `WorkerID` / `LeaseEpoch` / `LeaseToken` 围栏校验（失效返回 `409` 及 `code: "lease_lost"`）、`MemberSource`（防止本地数据库缓存回退覆盖近期满员状态）、`AssetGraceSeconds`（旧素材宽限期延迟回收）与 `AutoCreateClaimToken`（原子提交满员自动建群状态）。 |
+| `POST /api/sync/poll` | 多插件同级协同心跳与批量租约协调（需要 `group:update`，不消耗密钥额度、不写入 `api_audit`）。上报节点状态与规则摘要，按目标（`ExternalKey`）批量获取/续期粘性租约，返回服务端时间 `ServerNow`、目标新鲜度快照、托管项目全量自动同步目标（用于自动发现其他节点新建群）及同级节点规则一致性状态。默认心跳 25 秒、租约 TTL 75 秒。 |
+| `POST /api/sync/yield` | 同步节点主动让权或优雅退场（需要 `group:update`，不消耗密钥额度）。支持停机时传 `LeavesAll: true` 立即释放名下全部租约，或对单目标连续失败项写入局部惩罚窗，由其他健康同级节点接管。 |
+| `POST /api/projects/{slug}/sync/auto-create/claim`、`release` | 满员自动建群全局互斥票据申请与释放（需要 `group:update`）。服务端按 `(slug, group_name)` 校验全部已启用目标满员、全局上限、冷却期与在途建群锁，唯一签发 `ClaimToken` 与递增编号 `AllocatedIndex`；明确建群失败释放仅冷却当前节点，超时未知结果施加作用域冷却以防重复拉群。 |
+| `GET /api/sync/status`、`DELETE /api/sync/workers/{id}` | 查看账号下群活码协同同步节点状态、活跃租约、自动建群进度及规则漂移提示（`group:read`），或移除已退役节点记录（`group:update`）。节点离线超过 180 秒且项目开启通知时，复用 `NOTIFY_EMAIL` / `NOTIFY_WEBHOOK` 发送去重告警。 |
 | `POST /api/projects/{slug}/status` | 发送 `{"Disabled":true}` 停用，发送 `{"Disabled":false}` 重新启用。缺少布尔值会返回 400。 |
 | `POST /api/projects/{slug}/reset` | 发送 `{}` 清空项目访问统计，或发送 `{"Target":"目标 ID"}` 重置单个目标。无效目标、`null` 或其他操作的字段会返回 400。 |
 | `DELETE /api/projects/{slug}` | 永久删除所属项目和关联数据。 |

@@ -71,6 +71,14 @@ var client = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(_ *http.
 var notifySem = make(chan struct{}, 16)
 
 func notifyAsync(title string) {
+	notifyMessageAsync("码枢 · 达到阈值", "limit", title, title+" 已达阈值，请检查分配规则。")
+}
+
+func notifySyncAlertAsync(subject, title, msg string) {
+	notifyMessageAsync(subject, "sync_worker", title, msg)
+}
+
+func notifyMessageAsync(subject, event, title, msg string) {
 	select {
 	case notifySem <- struct{}{}:
 		go func() {
@@ -80,7 +88,7 @@ func notifyAsync(title string) {
 				}
 				<-notifySem
 			}()
-			notify(title)
+			notifyMessage(subject, event, title, msg)
 		}()
 	default:
 		log.Printf("notification queue full, skipped: %s", title)
@@ -88,36 +96,39 @@ func notifyAsync(title string) {
 }
 
 func notify(title string) {
+	notifyMessage("码枢 · 达到阈值", "limit", title, title+" 已达阈值，请检查分配规则。")
+}
+
+func notifyMessage(subject, event, title, msg string) {
 	if dest := os.Getenv("NOTIFY_EMAIL"); dest != "" {
-		if sendMail(dest, "码枢 · 达到阈值", title+" 已达阈值，请检查分配规则。") != nil {
-			log.Print("threshold email failed")
+		if sendMail(dest, subject, msg) != nil {
+			log.Printf("%s email failed", event)
 		}
 	}
 	if dest := os.Getenv("NOTIFY_WEBHOOK"); dest != "" {
 		var resp *http.Response
 		var e error
-		msg := title + " 已达阈值，请检查分配规则。"
 		switch os.Getenv("NOTIFY_FORMAT") {
 		case "serverchan":
-			resp, e = client.PostForm(dest, url.Values{"title": {"码枢 · 达到阈值"}, "desp": {msg}})
+			resp, e = client.PostForm(dest, url.Values{"title": {subject}, "desp": {msg}})
 		default:
-			payload := object{"event": "limit", "title": title}
+			payload := object{"event": event, "title": title, "message": msg}
 			switch os.Getenv("NOTIFY_FORMAT") {
 			case "wecom":
 				payload = object{"msgtype": "text", "text": object{"content": msg}}
 			case "bark":
-				payload = object{"title": "码枢 · 达到阈值", "body": msg}
+				payload = object{"title": subject, "body": msg}
 			}
 			resp, e = client.Post(dest, "application/json", bytes.NewBufferString(encode(payload)))
 		}
 		if e != nil {
-			log.Print("notification failed")
+			log.Printf("%s notification failed", event)
 			return
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode/100 != 2 {
-			log.Print("notification rejected")
+			log.Printf("%s notification rejected", event)
 		}
 	}
 }

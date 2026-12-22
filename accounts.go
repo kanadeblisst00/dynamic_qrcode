@@ -321,7 +321,7 @@ func (q *request) adminData() {
 			check(rsHits.Err())
 		}()
 		func() {
-			rsAssets := q.rows("SELECT owner,count(*) FROM assets GROUP BY owner")
+			rsAssets := q.rows("SELECT a.owner,count(*) FROM assets a WHERE NOT EXISTS(SELECT 1 FROM retired_assets r WHERE r.asset_id=a.id) GROUP BY a.owner")
 			defer rsAssets.Close()
 			for rsAssets.Next() {
 				var uid, count int

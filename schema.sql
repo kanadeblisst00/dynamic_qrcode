@@ -120,3 +120,74 @@ CREATE INDEX IF NOT EXISTS hits_at_idx ON hits (at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS projects_owner_updated_idx ON projects (owner, updated DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS hits_slug_at_idx ON hits (slug, at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS sticky_slug_expires_idx ON sticky (slug, expires);
+
+CREATE TABLE IF NOT EXISTS sync_workers (
+    owner               bigint  NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    worker_id           text    NOT NULL,
+    name                text    NOT NULL DEFAULT '',
+    account_hint        text    NOT NULL DEFAULT '',
+    version             text    NOT NULL DEFAULT '',
+    key_id              text    NOT NULL DEFAULT '',
+    ip                  text    NOT NULL DEFAULT '',
+    status              text    NOT NULL DEFAULT 'online',
+    rule_digest         text    NOT NULL DEFAULT '',
+    last_seen_at        bigint  NOT NULL,
+    offline_notified_at bigint  NOT NULL DEFAULT 0,
+    meta                jsonb   NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (owner, worker_id)
+);
+CREATE INDEX IF NOT EXISTS sync_workers_seen_idx ON sync_workers (owner, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS sync_workers_status_idx ON sync_workers (status, last_seen_at);
+
+CREATE TABLE IF NOT EXISTS sync_leases (
+    owner       bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slug        text   NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
+    scope_kind  text   NOT NULL,
+    scope_key   text   NOT NULL,
+    holder_id   text   NOT NULL,
+    epoch       bigint NOT NULL DEFAULT 1,
+    lease_token text   NOT NULL,
+    acquired_at bigint NOT NULL,
+    renewed_at  bigint NOT NULL,
+    expires_at  bigint NOT NULL,
+    PRIMARY KEY (owner, slug, scope_kind, scope_key)
+);
+CREATE INDEX IF NOT EXISTS sync_leases_holder_idx ON sync_leases (owner, holder_id);
+CREATE INDEX IF NOT EXISTS sync_leases_expires_idx ON sync_leases (expires_at);
+
+CREATE TABLE IF NOT EXISTS sync_penalties (
+    owner      bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slug       text   NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
+    scope_kind text   NOT NULL,
+    scope_key  text   NOT NULL,
+    worker_id  text   NOT NULL,
+    until_at   bigint NOT NULL,
+    reason     text   NOT NULL DEFAULT '',
+    PRIMARY KEY (owner, slug, scope_kind, scope_key, worker_id)
+);
+CREATE INDEX IF NOT EXISTS sync_penalties_until_idx ON sync_penalties (until_at);
+
+CREATE TABLE IF NOT EXISTS sync_auto_create_state (
+    owner                  bigint  NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slug                   text    NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
+    group_name             text    NOT NULL DEFAULT '',
+    next_index             integer NOT NULL DEFAULT 1,
+    created_count          integer NOT NULL DEFAULT 0,
+    last_attempt_at        bigint  NOT NULL DEFAULT 0,
+    last_created_at        bigint  NOT NULL DEFAULT 0,
+    last_created_room_id   text    NOT NULL DEFAULT '',
+    last_created_target_id text    NOT NULL DEFAULT '',
+    last_created_by        text    NOT NULL DEFAULT '',
+    in_flight_worker       text    NOT NULL DEFAULT '',
+    in_flight_token        text    NOT NULL DEFAULT '',
+    in_flight_index        integer NOT NULL DEFAULT 0,
+    in_flight_expires_at   bigint  NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, slug, group_name)
+);
+
+CREATE TABLE IF NOT EXISTS retired_assets (
+    asset_id  text   PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    owner     bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    delete_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS retired_assets_delete_idx ON retired_assets (delete_at);

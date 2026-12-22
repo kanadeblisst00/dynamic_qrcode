@@ -30,7 +30,7 @@ func (q *request) assets() {
 	q.need("assets:read")
 	q.allow("assets")
 	items := []Asset{}
-	rs := q.rows("SELECT id,name,length(content) FROM assets WHERE owner=$1 ORDER BY seq DESC", q.user.ID)
+	rs := q.rows("SELECT a.id,a.name,length(a.content) FROM assets a WHERE a.owner=$1 AND NOT EXISTS(SELECT 1 FROM retired_assets r WHERE r.asset_id=a.id) ORDER BY a.seq DESC", q.user.ID)
 	defer rs.Close()
 	for rs.Next() {
 		var a Asset

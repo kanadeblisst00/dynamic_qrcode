@@ -17,7 +17,7 @@ func (q *request) inspectUser() {
 	var teamName string
 	check(q.row("SELECT name FROM teams WHERE id=$1", target.Team).Scan(&teamName))
 	var assetCount int
-	check(q.row("SELECT count(*) FROM assets WHERE owner=$1", uid).Scan(&assetCount))
+	check(q.row("SELECT count(*) FROM assets a WHERE a.owner=$1 AND NOT EXISTS(SELECT 1 FROM retired_assets r WHERE r.asset_id=a.id)", uid).Scan(&assetCount))
 
 	readKinds := q.allowedKinds("read")
 	statsKinds := q.allowedKinds("stats")

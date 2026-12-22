@@ -100,7 +100,74 @@ function targetSyncMeta(k, t) {
   }
   if (t.QRNote) parts.push(`<small>${esc(t.QRNote)}</small>`)
   else if (t.MemberUpdatedAt) parts.push(`<small>同步于 ${fmt(t.MemberUpdatedAt)}</small>`)
+  if (t.SyncedBy) parts.push(`<small>节点：${esc(t.SyncedBy)}</small>`)
   return `<div class="meta-row">${parts.join('')}</div>`
+}
+function syncBadgeHTML(st) {
+  if (!st || !st.TotalWorkers) return ''
+  const pills = []
+  if (st.OnlineWorkers >= 2) {
+    pills.push(`<span class="pill ok">多机容灾 ${st.OnlineWorkers}/${st.TotalWorkers}</span>`)
+  } else if (st.OnlineWorkers === 1 && st.TotalWorkers >= 2) {
+    pills.push(`<span class="pill warn">单点降级 1/${st.TotalWorkers}</span>`)
+  } else if (st.OnlineWorkers === 1) {
+    pills.push(`<span class="pill info">单节点在线</span>`)
+  } else {
+    pills.push(`<span class="pill off">节点离线 0/${st.TotalWorkers}</span>`)
+  }
+  if (st.ConfigDrift) pills.push('<span class="pill warn">规则不一致</span>')
+  return pills.join('')
+}
+async function openSyncNodesModal(c, onChanged) {
+  const d = modal('群活码协同同步节点', '<div class="loading">正在加载节点状态…</div>')
+  d.classList.add('wide')
+  async function loadNodes() {
+    const data = await api('sync/status')
+    if (!d.isConnected || !d.open) return
+    const workers = data.Workers || []
+    const projects = data.Projects || {}
+    const onlineCount = workers.filter((w) => w.Online).length
+    const driftSlugs = Object.values(projects)
+      .filter((pr) => pr.ConfigDrift)
+      .map((pr) => pr.Slug)
+    const body = $('.dialog-body', d)
+    body.innerHTML = `
+      <div class="sync-summary">
+        <span class="pill ${onlineCount >= 2 ? 'ok' : onlineCount === 1 ? 'info' : 'off'}">在线 ${onlineCount} / 共 ${workers.length} 个同级节点</span>
+        <small>心跳周期 ${data.PollInterval || 25} 秒 · 租约超时 ${data.LeaseTTL || 75} 秒 · 离线阈值 ${data.OfflineThreshold || 180} 秒</small>
+      </div>
+      ${driftSlugs.length ? `<div class="sync-warn">检测到项目 <b>${esc(driftSlugs.join('、'))}</b> 存在同级节点规则不一致，请核对各插件配置。</div>` : ''}
+      ${
+        workers.length
+          ? workers
+              .map(
+                (w) => `<div class="line">
+                  <span>
+                    <b>${esc(w.Name || w.WorkerID)}</b>
+                    <span class="pill ${w.Online ? 'ok' : 'off'}">${w.Online ? '在线' : '离线'}</span>
+                    ${w.ActiveLeases > 0 ? `<span class="pill info">负责 ${w.ActiveLeases} 个目标</span>` : w.Online ? '<span class="pill">热备待命</span>' : ''}
+                    <small>${[w.AccountHint ? '账号 ' + w.AccountHint : '', w.Version ? '版本 ' + w.Version : '', w.IP ? 'IP ' + w.IP : '', '最后心跳 ' + fmt(w.LastSeenAt)].filter(Boolean).map(esc).join(' · ')}</small>
+                    ${w.Slugs?.length ? `<small>托管项目：${esc(w.Slugs.join('、'))}</small>` : ''}
+                    ${w.LastError ? `<small class="off">最近异常：${esc(w.LastError)}</small>` : ''}
+                  </span>
+                  <button type="button" class="danger" data-del-worker="${esc(w.WorkerID)}">移除</button>
+                </div>`,
+              )
+              .join('')
+          : empty('暂无已注册的同步节点', '在多个 rswxrobot 插件中配置相同的群活码同步规则后，节点将自动注册并在此显示。')
+      }`
+    for (const btn of $$('[data-del-worker]', body)) {
+      bindAction(btn, async () => {
+        const wid = btn.dataset.delWorker
+        if (!(await confirmModal('移除同步节点', `确认移除节点「${wid}」及其当前租约记录？如插件仍在运行，下次心跳会重新注册。`, '确认移除'))) return
+        await api('sync/workers/' + encodeURIComponent(wid), 'DELETE')
+        toast('同步节点已移除', 'ok')
+        if (onChanged) await onChanged()
+        if (d.isConnected && d.open) await loadNodes()
+      })
+    }
+  }
+  await loadNodes()
 }
 function targetHTML(k, t) {
   const scan = ['group', 'service'].includes(k)
@@ -285,12 +352,45 @@ function bindAction(button, action) {
 
 async function detail(c, p) {
   const previous = $('#dialog form')
-  const { Visits, Project: x } = await api(projectPath(p) + '&view=visits')
+  const [{ Visits, Project: x }, syncData] = await Promise.all([
+    api(projectPath(p) + '&view=visits'),
+    p.Kind === 'group' ? api('sync/status?slug=' + encodeURIComponent(p.Slug)).catch(() => null) : null,
+  ])
   if (!previous?.isConnected || !$('#dialog').open) return
+  const syncProj = syncData?.Projects?.[x.Slug]
+  const syncWorkers = syncData?.Workers || []
+  const leaseByKey = new Map()
+  for (const lv of syncProj?.Leases || []) {
+    if (lv.ScopeKind === 'target' && lv.Active) leaseByKey.set(lv.ScopeKey, lv.HolderName || lv.HolderID)
+  }
+  const acStates = syncProj?.AutoCreateStates || []
+  const syncSection =
+    x.Kind === 'group' && (syncWorkers.length || acStates.length)
+      ? `<div class="sync-section">
+          <div class="spread"><h3>协同同步节点</h3>${syncBadgeHTML(syncProj)}</div>
+          ${syncProj?.ConfigDrift ? '<div class="sync-warn">检测到多个在线节点的同步规则摘要不一致，请确认各插件配置一致。</div>' : ''}
+          ${syncWorkers
+            .map(
+              (w) => `<div class="line"><span><b>${esc(w.Name || w.WorkerID)}</b> <span class="pill ${w.Online ? 'ok' : 'off'}">${w.Online ? '在线' : '离线'}</span>${w.ActiveLeases > 0 ? ` <span class="pill info">负责 ${w.ActiveLeases} 个目标</span>` : w.Online ? ' <span class="pill">热备待命</span>' : ''}<small>${[w.AccountHint ? '账号 ' + w.AccountHint : '', '心跳 ' + fmt(w.LastSeenAt)].filter(Boolean).map(esc).join(' · ')}</small>${w.LastError ? `<small class="off">异常：${esc(w.LastError)}</small>` : ''}</span></div>`,
+            )
+            .join('')}
+          ${acStates
+            .map(
+              (ac) => `<small class="sync-ac-line">自动建群${ac.GroupName ? `（${esc(ac.GroupName)}）` : ''}：已建 ${ac.CreatedCount} 群 · 下一编号 ${ac.NextIndex}${ac.InFlightWorker ? ` · 建群中（${esc(ac.InFlightWorker)}）` : ''}${ac.LastCreatedAt ? ` · 最近建群 ${fmt(ac.LastCreatedAt)}` : ''}</small>`,
+            )
+            .join('')}
+        </div>`
+      : ''
   const d = modal(
     '访问详情',
     `<h3>${esc(x.Title)}</h3><p>累计 ${x.Hits} 次 · 今日 ${x.Today} 次 · 互动 ${x.Actions} 次</p>
- ${(x.Targets || []).map((t, i) => `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${t.AutoManaged ? '<span class="pill info">自动同步</span> ' : ''}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}${x.Kind === 'group' && (t.MemberUpdatedAt || t.MemberLimit) ? ` · 群人数 ${t.MemberCount}${t.MemberLimit ? '/' + t.MemberLimit : ''}` : ''}</small><button type="button" data-reset="${t.ID}">清零</button></div>`).join('')}
+ ${(x.Targets || [])
+   .map((t, i) => {
+     const leaseHolder = leaseByKey.get(t.ExternalKey) || leaseByKey.get('target:' + t.ID) || t.SyncedBy
+     return `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${t.AutoManaged ? '<span class="pill info">自动同步</span> ' : ''}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}${x.Kind === 'group' && (t.MemberUpdatedAt || t.MemberLimit) ? ` · 群人数 ${t.MemberCount}${t.MemberLimit ? '/' + t.MemberLimit : ''}` : ''}${leaseHolder ? ` · 节点 ${esc(leaseHolder)}` : ''}</small><button type="button" data-reset="${t.ID}">清零</button></div>`
+   })
+   .join('')}
+ ${syncSection}
  <div class="spread"><h3>最近来源</h3><button type="button" data-reset="" class="danger">清空访问数据</button></div>
  ${Visits.map((v) => `<div class="line"><span>${esc(v.IP)}${v.Province ? ` · ${esc(formatRegion(v.Province, v.City, ' '))}` : ''} · ${esc(deviceLabel(v.Device))} / ${esc(platformLabel(v.App))}<small>${fmt(v.Last)} ${esc(v.Campaign)}</small></span><b>${v.Count} 次</b></div>`).join('') || empty('暂无访问记录')}`,
   )
@@ -305,7 +405,7 @@ async function detail(c, p) {
     })
   }
 }
-export function projectRows(c, list, selectable = false) {
+export function projectRows(c, list, selectable = false, syncProjects = null) {
   const rows = $('#rows', c.main)
   rows.innerHTML =
     list
@@ -315,8 +415,9 @@ export function projectRows(c, list, selectable = false) {
         const modeText = modeShort[p.Mode] || '顺序'
         const limitPct = p.Limit > 0 ? Math.min(100, Math.round((p.Hits * 100) / p.Limit)) : 0
         const hasAutoSync = p.Kind === 'group' && (p.Targets || []).some((t) => t.AutoManaged)
+        const syncPills = p.Kind === 'group' ? syncBadgeHTML(syncProjects?.[p.Slug]) : ''
         return `<div class="project ${selectable ? 'selectable' : ''}" data-row="${i}">${selectable ? `<input type="checkbox" data-batch-item value="${esc(p.Slug)}" aria-label="选择项目">` : ''}${badge(p.Kind, Object.keys(descriptions).indexOf(p.Kind))}
- <div class="title"><b>${esc(p.Title)}</b><a target="_blank" rel="noopener" href="${esc(p.URL)}">${names[p.Kind]} · /s/${esc(p.Slug)}</a><div class="meta-row"><span>${targetCount} 个目标</span><span>${modeText}</span>${hasAutoSync ? '<span>自动同步</span>' : ''}${p.Tabs ? '<span>分组标签</span>' : ''}${p.Sticky ? '<span>7天去重</span>' : ''}${p.Limit > 0 ? `<span>上限 ${p.Hits}/${p.Limit}</span>` : ''}</div>${p.Limit > 0 ? `<div class="usage-bar" title="访问配额已用 ${limitPct}%"><span style="width:${limitPct}%"></span></div>` : ''}</div>
+ <div class="title"><b>${esc(p.Title)}</b><a target="_blank" rel="noopener" href="${esc(p.URL)}">${names[p.Kind]} · /s/${esc(p.Slug)}</a><div class="meta-row"><span>${targetCount} 个目标</span><span>${modeText}</span>${hasAutoSync ? '<span>自动同步</span>' : ''}${syncPills}${p.Tabs ? '<span>分组标签</span>' : ''}${p.Sticky ? '<span>7天去重</span>' : ''}${p.Limit > 0 ? `<span>上限 ${p.Hits}/${p.Limit}</span>` : ''}</div>${p.Limit > 0 ? `<div class="usage-bar" title="访问配额已用 ${limitPct}%"><span style="width:${limitPct}%"></span></div>` : ''}</div>
  <span class="status ${p.Disabled || expired ? 'off' : ''}">${p.Disabled ? '已停用' : expired ? '已过期' : '运行中'}</span>
  <div class="count" data-act="detail" role="button" tabindex="0" title="点击查看访问详情"><b>${p.Hits.toLocaleString()}</b><small>今日 ${p.Today}</small></div>
  <div class="actions"><button type="button" class="icon" data-act="copy" title="复制推广链接" aria-label="复制推广链接">${icon('copy', 15)}</button><button data-act="share">分享</button><button data-act="edit">编辑</button><button data-act="more" aria-label="更多操作">${icon('more')}</button></div></div>`
@@ -366,6 +467,7 @@ export function projectList(c) {
   let statusFilter = 'all'
   let sortBy = 'updated'
   let keyword = ''
+  let syncProjects = null
 
   const getFiltered = () => {
     const nowSec = Date.now() / 1000
@@ -388,7 +490,7 @@ export function projectList(c) {
     heading(
       names[page],
       descriptions[page],
-      `${page === 'short' ? '<button id="batch">批量创建</button>' : ''}<button id="new" class="primary">${icon('plus')}新建${names[page]}</button>`,
+      `${page === 'short' ? '<button id="batch">批量创建</button>' : ''}${page === 'group' ? '<button id="sync-nodes">同步节点</button>' : ''}<button id="new" class="primary">${icon('plus')}新建${names[page]}</button>`,
     ) +
     `<section class="panel" id="proj-panel">
       <div class="spread toolbar">
@@ -421,10 +523,21 @@ export function projectList(c) {
     const filtered = getFiltered()
     $('#proj-count', c.main).textContent =
       filtered.length === list.length ? `${list.length}` : `${filtered.length} / ${list.length}`
-    projectRows(c, filtered, true)
+    projectRows(c, filtered, true, syncProjects)
     syncBatch()
   }
   redrawRows()
+  const loadSyncSummary = async () => {
+    if (page !== 'group') return
+    const data = await api('sync/status').catch(() => null)
+    if (!data || !$('#proj-panel', c.main)?.isConnected) return
+    syncProjects = data.Projects || {}
+    redrawRows()
+  }
+  if (page === 'group') {
+    loadSyncSummary()
+    $('#sync-nodes', c.main).onclick = () => openSyncNodesModal(c, loadSyncSummary)
+  }
   $('.search input', c.main).oninput = (e) => {
     keyword = e.target.value
     redrawRows()
