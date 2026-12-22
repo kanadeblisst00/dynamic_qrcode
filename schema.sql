@@ -178,6 +178,7 @@ CREATE TABLE IF NOT EXISTS sync_auto_create_state (
     last_created_room_id   text    NOT NULL DEFAULT '',
     last_created_target_id text    NOT NULL DEFAULT '',
     last_created_by        text    NOT NULL DEFAULT '',
+    last_claim_token       text    NOT NULL DEFAULT '',
     in_flight_worker       text    NOT NULL DEFAULT '',
     in_flight_token        text    NOT NULL DEFAULT '',
     in_flight_index        integer NOT NULL DEFAULT 0,

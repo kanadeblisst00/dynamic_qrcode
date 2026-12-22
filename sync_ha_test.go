@@ -15,6 +15,9 @@ func TestSyncHAHelpersUnit(t *testing.T) {
 	if got := validateSyncWorkerID("  node-01:wx_a.1 "); got != "node-01:wx_a.1" {
 		t.Fatalf("unexpected worker id: %q", got)
 	}
+	if got := validateExternalKey("  10001@chatroom "); got != "10001@chatroom" {
+		t.Fatalf("unexpected external key: %q", got)
+	}
 	p := Project{
 		Slug: "grp1",
 		Kind: "group",
@@ -24,15 +27,22 @@ func TestSyncHAHelpersUnit(t *testing.T) {
 			{ID: "t3", ExternalKey: "10003@chatroom", Group: "支付宝", MemberCount: 50, MemberUpdatedAt: 100},
 		},
 	}
-	if got := canonicalTargetScopeKey(p, "t1", ""); got != "10001@chatroom" {
-		t.Fatalf("canonicalTargetScopeKey via TargetID -> ExternalKey = %q, want 10001@chatroom", got)
+	if idx, code, _ := inspectTargetBinding(p, "t1", "10001@chatroom"); idx != 0 || code != "" {
+		t.Fatalf("inspectTargetBinding match = (%d, %q), want (0, '')", idx, code)
 	}
-	if got := canonicalTargetScopeKey(p, "t2", ""); got != "target:t2" {
-		t.Fatalf("canonicalTargetScopeKey fallback = %q, want target:t2", got)
+	if _, code, _ := inspectTargetBinding(p, "t1", "99999@chatroom"); code != "external_key_mismatch" {
+		t.Fatalf("inspectTargetBinding mismatch = %q, want external_key_mismatch", code)
 	}
-	if got := canonicalTargetScopeKey(p, "t2", "20002@chatroom"); got != "20002@chatroom" {
-		t.Fatalf("canonicalTargetScopeKey explicit ExternalKey = %q, want 20002@chatroom", got)
+	if _, code, _ := inspectTargetBinding(p, "t2", "10001@chatroom"); code != "duplicate_external_key" {
+		t.Fatalf("inspectTargetBinding dup = %q, want duplicate_external_key", code)
 	}
+	if idx, code, _ := inspectTargetBinding(p, "t2", "10002@chatroom"); idx != 1 || code != "" {
+		t.Fatalf("inspectTargetBinding first bind = (%d, %q), want (1, '')", idx, code)
+	}
+	if _, code, _ := inspectTargetBinding(p, "t1", ""); code != "invalid_external_key" {
+		t.Fatalf("inspectTargetBinding empty key = %q, want invalid_external_key", code)
+	}
+
 	matched := matchingAutoCreateTargets(p, "微信")
 	if len(matched) != 1 || matched[0].ID != "t1" {
 		t.Fatalf("matchingAutoCreateTargets(微信) = %+v, want [t1]", matched)
@@ -88,7 +98,108 @@ func TestLandingTemplateHidesSyncWorkerMetadata(t *testing.T) {
 	}
 }
 
-func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
+func TestSyncHAStrictValidationAndGuards(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 22, 11, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	f.app.now = func() time.Time { return now }
+
+	// Duplicate ExternalKey in project creation is rejected.
+	f.call("POST", "/api/projects", Project{
+		Kind:  "group",
+		Title: "重复外部群",
+		Targets: []Target{
+			{Label: "1群", URL: "https://example.org/a", ExternalKey: "dup@chatroom"},
+			{Label: "2群", URL: "https://example.org/b", ExternalKey: "dup@chatroom"},
+		},
+	}, 400)
+
+	p := f.create(Project{
+		Kind:  "group",
+		Title: "严格校验群",
+		Targets: []Target{
+			{Label: "1群", URL: "https://example.org/a", ExternalKey: "10001@chatroom", MemberLimit: 200},
+			{Label: "2群", URL: "https://example.org/b", ExternalKey: "10002@chatroom", MemberLimit: 200},
+		},
+	})
+	t1, t2 := p.Targets[0].ID, p.Targets[1].ID
+	key := f.scoped("group:read", "group:update", "assets:upload")
+
+	// Missing lease/claim (legacy unleased path removed) must be rejected with 400.
+	key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":     "worker-a",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  10,
+		"MemberSource": "memory",
+	}, 400)
+
+	// Missing ExternalKey must be rejected with 400.
+	key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":     "worker-a",
+		"TargetID":     t1,
+		"MemberCount":  10,
+		"MemberSource": "memory",
+		"LeaseEpoch":   1,
+		"LeaseToken":   "tok",
+	}, 400)
+
+	// Missing MemberSource when MemberCount is provided must be rejected with 400.
+	epoch1, tok1 := acquireLease(t, key, "worker-a", p.Slug, t1, "10001@chatroom")
+	key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":    "worker-a",
+		"TargetID":    t1,
+		"ExternalKey": "10001@chatroom",
+		"MemberCount": 10,
+		"LeaseEpoch":  epoch1,
+		"LeaseToken":  tok1,
+	}, 400)
+
+	// Providing BOTH LeaseToken and AutoCreateClaimToken must be rejected with 400.
+	key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":             "worker-a",
+		"ExternalKey":          "10001@chatroom",
+		"CreateIfMissing":      true,
+		"MemberCount":          10,
+		"MemberSource":         "memory",
+		"LeaseEpoch":           epoch1,
+		"LeaseToken":           tok1,
+		"AutoCreateClaimToken": "some-claim",
+	}, 400)
+
+	// Poll rejects mismatched TargetID/ExternalKey and missing ExternalKey with Role="invalid".
+	badPoll := parsed[syncPollResponse](t, key.call("POST", "/api/sync/poll", object{
+		"WorkerID": "worker-a",
+		"Name":     "节点A",
+		"Targets": []object{
+			{"Slug": p.Slug, "TargetID": t1, "ExternalKey": ""},
+			{"Slug": p.Slug, "TargetID": t1, "ExternalKey": "99999@chatroom"},
+			{"Slug": p.Slug, "TargetID": t2, "ExternalKey": "10001@chatroom"},
+		},
+	}, 200))
+	for i, item := range badPoll.Targets {
+		if item.Role != "invalid" || item.Error == "" {
+			t.Fatalf("badPoll[%d] = %+v, want Role=invalid", i, item)
+		}
+	}
+
+	// targets/sync rejects external_key_mismatch and duplicate_external_key with 409.
+	mismatchResp := key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":     "worker-a",
+		"TargetID":     t2,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  10,
+		"MemberSource": "memory",
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
+	}, 409)
+	var errObj map[string]string
+	_ = json.Unmarshal(mismatchResp.Body.Bytes(), &errObj)
+	if errObj["code"] != "external_key_mismatch" {
+		t.Fatalf("expected external_key_mismatch, got %+v", errObj)
+	}
+}
+
+func TestSyncHAPollStickyLeaseFailoverForceClaimAndFencing(t *testing.T) {
 	f := setup(t)
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.FixedZone("CST", 8*3600))
 	f.app.now = func() time.Time { return now }
@@ -110,7 +221,6 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 	})
 	t1, t2 := p.Targets[0].ID, p.Targets[1].ID
 
-	// Create two API keys (one with strict quota to prove poll/yield do not spend quota).
 	keyARes := parsed[map[string]string](t, f.call("POST", "/api/keys", Key{
 		Name:   "node-a-key",
 		Quota:  20,
@@ -144,9 +254,6 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 	if len(pollA1.Targets) != 2 || pollA1.Targets[0].Role != "active" || pollA1.Targets[1].Role != "active" {
 		t.Fatalf("expected worker-a active on both targets: %+v", pollA1.Targets)
 	}
-	if pollA1.Targets[0].LeaseEpoch != 1 || pollA1.Targets[0].LeaseToken == "" {
-		t.Fatalf("expected epoch=1 and non-empty token: %+v", pollA1.Targets[0])
-	}
 	origToken1 := pollA1.Targets[0].LeaseToken
 
 	// Verify poll did NOT consume key quota or write api_audit.
@@ -155,8 +262,7 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 			t.Fatalf("sync poll consumed API key quota: used=%d", k.Used)
 		}
 	}
-	auditBefore := parsed[[]AuditEntry](t, f.call("GET", "/api/audit", nil, 200))
-	for _, entry := range auditBefore {
+	for _, entry := range parsed[[]AuditEntry](t, f.call("GET", "/api/audit", nil, 200)) {
 		if strings.Contains(entry.Operation, "/api/sync/poll") {
 			t.Fatalf("sync poll should not spam api_audit: %+v", entry)
 		}
@@ -168,7 +274,7 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 		t.Fatalf("expected no config drift when rule digests match")
 	}
 	for _, item := range pollB1.Targets {
-		if item.Role != "standby" || item.HolderID != "worker-a" || item.LeaseToken != "" {
+		if item.Role != "standby" || item.HolderID != "worker-a" || item.HolderName != "节点A" || item.LeaseToken != "" {
 			t.Fatalf("expected standby without token for worker-b: %+v", item)
 		}
 	}
@@ -180,22 +286,20 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 		t.Fatalf("renewal should preserve epoch & token: %+v", pollA2.Targets[0])
 	}
 
-	// 4. Worker A syncs t1 with fencing token + AssetGraceSeconds=1800 (twice to test retired_assets).
+	// 4. Worker A syncs t1 twice -> old asset always enters retired_assets grace queue.
 	syncA1 := parsed[struct {
-		Target          Target
-		ImageChanged    bool
-		RetiredOldAsset string
+		Target       Target
+		ImageChanged bool
 	}](t, keyA.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":          t1,
-		"ExternalKey":       "10001@chatroom",
-		"MemberCount":       120,
-		"MemberLimit":       200,
-		"MemberSource":      "memory",
-		"QRImageBase64":     b64_1,
-		"WorkerID":          "worker-a",
-		"LeaseEpoch":        1,
-		"LeaseToken":        origToken1,
-		"AssetGraceSeconds": 1800,
+		"TargetID":      t1,
+		"ExternalKey":   "10001@chatroom",
+		"MemberCount":   120,
+		"MemberLimit":   200,
+		"MemberSource":  "memory",
+		"QRImageBase64": b64_1,
+		"WorkerID":      "worker-a",
+		"LeaseEpoch":    1,
+		"LeaseToken":    origToken1,
 	}, 200))
 	if !syncA1.ImageChanged || syncA1.Target.SyncedBy != "节点A" || syncA1.Target.MemberSource != "memory" {
 		t.Fatalf("unexpected syncA1: %+v", syncA1)
@@ -205,23 +309,20 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 	syncA2 := parsed[struct {
 		Target          Target
 		ImageChanged    bool
-		DeletedOldAsset string
 		RetiredOldAsset string
 	}](t, keyA.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":          t1,
-		"ExternalKey":       "10001@chatroom",
-		"MemberCount":       150,
-		"MemberSource":      "memory",
-		"QRImageBase64":     b64_2,
-		"WorkerID":          "worker-a",
-		"LeaseEpoch":        1,
-		"LeaseToken":        origToken1,
-		"AssetGraceSeconds": 1800,
+		"TargetID":      t1,
+		"ExternalKey":   "10001@chatroom",
+		"MemberCount":   150,
+		"MemberSource":  "memory",
+		"QRImageBase64": b64_2,
+		"WorkerID":      "worker-a",
+		"LeaseEpoch":    1,
+		"LeaseToken":    origToken1,
 	}, 200))
-	if !syncA2.ImageChanged || syncA2.DeletedOldAsset != "" || syncA2.RetiredOldAsset != asset1ID {
-		t.Fatalf("expected old asset retired instead of immediately deleted: %+v", syncA2)
+	if !syncA2.ImageChanged || syncA2.RetiredOldAsset != asset1ID {
+		t.Fatalf("expected old asset retired into grace queue: %+v", syncA2)
 	}
-	// Old asset remains readable during grace period, yet hidden from user asset gallery.
 	f.call("GET", "/media/"+asset1ID, nil, 200)
 	for _, a := range parsed[[]Asset](t, f.call("GET", "/api/assets", nil, 200)) {
 		if a.ID == asset1ID {
@@ -242,12 +343,13 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 
 	// 6. Stale Worker A wakes up and attempts write with old Epoch 1 -> rejected with 409 lease_lost.
 	staleResp := keyA.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"ExternalKey": "10001@chatroom",
-		"MemberCount": 110,
-		"WorkerID":    "worker-a",
-		"LeaseEpoch":  1,
-		"LeaseToken":  origToken1,
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  110,
+		"MemberSource": "memory",
+		"WorkerID":     "worker-a",
+		"LeaseEpoch":   1,
+		"LeaseToken":   origToken1,
 	}, 409)
 	var errObj map[string]string
 	_ = json.Unmarshal(staleResp.Body.Bytes(), &errObj)
@@ -283,9 +385,8 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 		t.Fatalf("expected stale database downgrade ignored: %+v", dbFallback)
 	}
 
-	// 8. Partial room failure yield: Worker B yields only 10002@chatroom with penalty.
-	// Bring Worker A back online first so Worker B has a healthy peer to hand off to.
-	keyA.call("POST", "/api/sync/poll", pollPayload("worker-a", "节点A", "digest-v2"), 200) // also tests ConfigDrift!
+	// 8. Partial room failure yield + ConfigDrift detection.
+	keyA.call("POST", "/api/sync/poll", pollPayload("worker-a", "节点A", "digest-v2"), 200)
 	yieldRes := parsed[struct{ Released, Penalized int }](t, keyB.call("POST", "/api/sync/yield", object{
 		"WorkerID": "worker-b",
 		"Items": []object{{
@@ -300,25 +401,46 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 		t.Fatalf("unexpected partial yield result: %+v", yieldRes)
 	}
 	pollB3 := parsed[syncPollResponse](t, keyB.call("POST", "/api/sync/poll", pollPayload("worker-b", "节点B", "digest-v1"), 200))
-	if !pollB3.ConfigDrift {
-		t.Fatalf("expected ConfigDrift=true when worker-a has digest-v2 and worker-b has digest-v1")
-	}
-	if pollB3.Targets[0].Role != "active" || pollB3.Targets[1].Role != "penalized" {
-		t.Fatalf("expected worker-b active on r1 and penalized on r2: %+v", pollB3.Targets)
+	if !pollB3.ConfigDrift || pollB3.Targets[0].Role != "active" || pollB3.Targets[1].Role != "penalized" {
+		t.Fatalf("unexpected pollB3: drift=%v targets=%+v", pollB3.ConfigDrift, pollB3.Targets)
 	}
 	pollA3 := parsed[syncPollResponse](t, keyA.call("POST", "/api/sync/poll", pollPayload("worker-a", "节点A", "digest-v1"), 200))
 	if pollA3.Targets[0].Role != "standby" || pollA3.Targets[1].Role != "active" {
 		t.Fatalf("expected worker-a standby on r1 and active on r2: %+v", pollA3.Targets)
 	}
 
-	// 9. Graceful leave releases remaining leases immediately (0s wait).
+	// 9. Explicit ForceClaim (manual sync_now) cleanly bumps epoch, clears penalty, and fences previous holder!
+	forceB := parsed[syncPollResponse](t, keyB.call("POST", "/api/sync/poll", object{
+		"WorkerID":   "worker-b",
+		"Name":       "节点B",
+		"RuleDigest": "digest-v1",
+		"ForceClaim": true,
+		"Targets": []object{
+			{"Slug": p.Slug, "TargetID": t2, "ExternalKey": "10002@chatroom"},
+		},
+	}, 200))
+	if forceB.Targets[0].Role != "active" || forceB.Targets[0].LeaseEpoch <= pollA3.Targets[1].LeaseEpoch {
+		t.Fatalf("expected ForceClaim to bump epoch and grant active lease: %+v", forceB.Targets[0])
+	}
+	// Worker A's previous lease on t2 is now fenced out!
+	keyA.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"TargetID":     t2,
+		"ExternalKey":  "10002@chatroom",
+		"MemberCount":  50,
+		"MemberSource": "memory",
+		"WorkerID":     "worker-a",
+		"LeaseEpoch":   pollA3.Targets[1].LeaseEpoch,
+		"LeaseToken":   pollA3.Targets[1].LeaseToken,
+	}, 409)
+
+	// 10. Graceful leave releases remaining leases immediately.
 	keyB.call("POST", "/api/sync/yield", object{"WorkerID": "worker-b", "LeavesAll": true, "Reason": "停机维护"}, 200)
 	pollA4 := parsed[syncPollResponse](t, keyA.call("POST", "/api/sync/poll", pollPayload("worker-a", "节点A", "digest-v1"), 200))
 	if pollA4.Targets[0].Role != "active" || pollA4.Targets[1].Role != "active" {
-		t.Fatalf("expected worker-a immediately reclaims r1 after worker-b leaves: %+v", pollA4.Targets)
+		t.Fatalf("expected worker-a immediately reclaims both targets after worker-b leaves: %+v", pollA4.Targets)
 	}
 
-	// 10. Quota-exhausted key gets 429 on /api/sync/poll so it cannot hold leases.
+	// 11. Quota-exhausted key gets 429 on /api/sync/poll so it cannot hold leases.
 	exhaustedKeyRes := parsed[map[string]string](t, f.call("POST", "/api/keys", Key{
 		Name:   "quota-1-sync",
 		Quota:  1,
@@ -327,7 +449,7 @@ func TestSyncHAPollStickyLeaseFailoverAndFencing(t *testing.T) {
 	exhausted := *f
 	exhausted.auth = nil
 	exhausted.key = exhaustedKeyRes["Token"]
-	exhausted.call("GET", "/api/projects", nil, 200) // uses the 1 allowed call
+	exhausted.call("GET", "/api/projects", nil, 200)
 	exhausted.call("POST", "/api/sync/poll", pollPayload("worker-c", "节点C", "digest-v1"), 429)
 }
 
@@ -348,6 +470,24 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 
 	keyA := f.scoped("group:read", "group:update", "assets:upload")
 	keyB := f.scoped("group:read", "group:update", "assets:upload")
+	epoch1, tok1 := acquireLease(t, keyA, "worker-a", p.Slug, t1, "10001@chatroom")
+
+	// Disabled project rejects auto-create claim with project_inactive.
+	f.call("POST", "/api/projects/"+p.Slug+"/status", object{"Disabled": true}, 200)
+	resDisabled := parsed[struct {
+		Granted bool
+		Reason  string
+	}](t, keyA.call("POST", "/api/projects/"+p.Slug+"/sync/auto-create/claim", object{
+		"WorkerID":         "worker-a",
+		"TriggerThreshold": 200,
+		"MaxAutoRooms":     5,
+		"CooldownMinutes":  30,
+		"LocalNextIndex":   2,
+	}, 200))
+	if resDisabled.Granted || resDisabled.Reason != "project_inactive" {
+		t.Fatalf("expected project_inactive on disabled project, got %+v", resDisabled)
+	}
+	f.call("POST", "/api/projects/"+p.Slug+"/status", object{"Disabled": false}, 200)
 
 	// Before member count is reported, claim rejects with member_count_unknown.
 	resUnknown := parsed[struct {
@@ -366,9 +506,13 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 
 	// Sync to 150 (< 200) -> claim rejects with target_not_full.
 	keyA.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"ExternalKey": "10001@chatroom",
-		"MemberCount": 150,
+		"WorkerID":     "worker-a",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  150,
+		"MemberSource": "memory",
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
 	}, 200)
 	resNotFull := parsed[struct {
 		Granted bool
@@ -386,9 +530,13 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 
 	// Sync to 200 (full!) -> concurrent claims from worker-a and worker-b: EXACTLY ONE wins!
 	keyA.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"ExternalKey": "10001@chatroom",
-		"MemberCount": 200,
+		"WorkerID":     "worker-a",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  200,
+		"MemberSource": "memory",
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
 	}, 200)
 
 	type claimResp struct {
@@ -453,12 +601,14 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 		t.Fatalf("expected loser blocked by cooldown after expired in_flight: %+v", loserCooldown)
 	}
 
-	// Winner commits newly created room 20001@chatroom atomically via targets/sync.
+	// Winner commits newly created room 20001@chatroom atomically via targets/sync and receives initial lease.
 	commitRes := parsed[struct {
 		Created             bool
 		AutoCreateCommitted bool
 		AutoCreateNextIndex int
 		AutoCreateCount     int
+		LeaseEpoch          int64
+		LeaseToken          string
 		Target              Target
 	}](t, winnerClient.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
 		"ExternalKey":          "20001@chatroom",
@@ -466,6 +616,7 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 		"Label":                "交流群2",
 		"MemberCount":          3,
 		"MemberLimit":          200,
+		"MemberSource":         "memory",
 		"QRURL":                "https://weixin.qq.com/g/room2",
 		"WorkerID":             winnerID,
 		"AutoCreateClaimToken": results[grantedIdx].ClaimToken,
@@ -473,31 +624,70 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 	if !commitRes.Created || !commitRes.AutoCreateCommitted || commitRes.AutoCreateNextIndex != 3 || commitRes.AutoCreateCount != 1 {
 		t.Fatalf("unexpected auto-create commit result: %+v", commitRes)
 	}
+	if commitRes.LeaseEpoch != 1 || commitRes.LeaseToken == "" {
+		t.Fatalf("expected initial target lease returned on auto-create commit: %+v", commitRes)
+	}
 
-	// Idempotent retry of the exact same room commit does not double-count.
+	// Forged or cross-worker claim replay against last_created_room_id must be rejected with 409 claim_invalid.
+	forgedReplay := parsed[map[string]any](t, loserClient.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"ExternalKey":          "20001@chatroom",
+		"CreateIfMissing":      true,
+		"Label":                "伪造覆盖",
+		"MemberCount":          99,
+		"MemberSource":         "memory",
+		"QRURL":                "https://weixin.qq.com/g/forged",
+		"WorkerID":             loserID,
+		"AutoCreateClaimToken": "forged-claim-token",
+	}, 409))
+	if forgedReplay["code"] != "claim_invalid" {
+		t.Fatalf("expected 409 claim_invalid on forged claim replay, got %+v", forgedReplay)
+	}
+	wrongTokReplay := parsed[map[string]any](t, winnerClient.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"ExternalKey":          "20001@chatroom",
+		"CreateIfMissing":      true,
+		"Label":                "错误票据重放",
+		"MemberCount":          99,
+		"MemberSource":         "memory",
+		"QRURL":                "https://weixin.qq.com/g/forged2",
+		"WorkerID":             winnerID,
+		"AutoCreateClaimToken": "wrong-token",
+	}, 409))
+	if wrongTokReplay["code"] != "claim_invalid" {
+		t.Fatalf("expected 409 claim_invalid on wrong token replay, got %+v", wrongTokReplay)
+	}
+
+	// Genuine idempotent retry of the exact same (worker, claim_token, external_key) does not double-count or mutate state.
 	commitRetry := parsed[struct {
 		Created             bool
+		ImageChanged        bool
 		AutoCreateCommitted bool
 		AutoCreateNextIndex int
 		AutoCreateCount     int
+		LeaseEpoch          int64
+		LeaseToken          string
+		Target              Target
 	}](t, winnerClient.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
 		"ExternalKey":          "20001@chatroom",
 		"CreateIfMissing":      true,
-		"Label":                "交流群2",
-		"MemberCount":          3,
+		"Label":                "不应覆盖的新名称",
+		"MemberCount":          99,
 		"MemberLimit":          200,
-		"QRURL":                "https://weixin.qq.com/g/room2",
+		"MemberSource":         "memory",
+		"QRURL":                "https://weixin.qq.com/g/room2-should-not-overwrite",
 		"WorkerID":             winnerID,
 		"AutoCreateClaimToken": results[grantedIdx].ClaimToken,
 	}, 200))
-	if commitRetry.Created || !commitRetry.AutoCreateCommitted || commitRetry.AutoCreateNextIndex != 3 || commitRetry.AutoCreateCount != 1 {
-		t.Fatalf("idempotent commit retry double-counted: %+v", commitRetry)
+	if commitRetry.Created || commitRetry.ImageChanged || !commitRetry.AutoCreateCommitted || commitRetry.AutoCreateNextIndex != 3 || commitRetry.AutoCreateCount != 1 {
+		t.Fatalf("idempotent commit retry double-counted or mutated: %+v", commitRetry)
+	}
+	if commitRetry.Target.MemberCount != 3 || commitRetry.Target.Label != "交流群2" || commitRetry.LeaseEpoch != 1 || commitRetry.LeaseToken != commitRes.LeaseToken {
+		t.Fatalf("idempotent commit retry should preserve committed target and initial lease: %+v", commitRetry)
 	}
 
 	// Loser polls and automatically discovers newly created 20001@chatroom & NextIndex=3.
 	pollLoser := parsed[syncPollResponse](t, loserClient.call("POST", "/api/sync/poll", object{
 		"WorkerID": loserID,
-		"Name":     "备机",
+		"Name":     "同级节点",
 		"Targets": []object{
 			{"Slug": p.Slug, "TargetID": t1, "ExternalKey": "10001@chatroom"},
 		},
@@ -510,18 +700,24 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 		t.Fatalf("expected peer to see NextIndex=3: %+v", pollLoser.Projects[0].AutoCreateStates)
 	}
 
-	// Fill 20001@chatroom to 200 and advance past cooldown; test failed_before_create hands off to peer!
+	// Fill 20001@chatroom to 200 under renewed lease after cooldown; test failed_before_create hands off to peer!
 	now = now.Add(35 * time.Minute)
+	ep2, tok2 := acquireLease(t, winnerClient, winnerID, p.Slug, commitRes.Target.ID, "20001@chatroom")
 	winnerClient.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"ExternalKey": "20001@chatroom",
-		"MemberCount": 200,
+		"WorkerID":     winnerID,
+		"TargetID":     commitRes.Target.ID,
+		"ExternalKey":  "20001@chatroom",
+		"MemberCount":  200,
+		"MemberSource": "memory",
+		"LeaseEpoch":   ep2,
+		"LeaseToken":   tok2,
 	}, 200)
 	claim2 := parsed[claimResp](t, winnerClient.call("POST", "/api/projects/"+p.Slug+"/sync/auto-create/claim", object{
 		"WorkerID":         winnerID,
 		"TriggerThreshold": 200,
 		"MaxAutoRooms":     5,
 		"CooldownMinutes":  30,
-		"LocalNextIndex":   2, // stale local index must be ignored in favor of server NextIndex=3
+		"LocalNextIndex":   2,
 	}, 200))
 	if !claim2.Granted || claim2.AllocatedIndex != 3 {
 		t.Fatalf("expected AllocatedIndex=3 from server state, got %+v", claim2)
@@ -534,7 +730,6 @@ func TestSyncHAAutoCreateMutualExclusionAndRecovery(t *testing.T) {
 		"Error":           "好友风控限制",
 	}, 200)
 
-	// Failed worker is penalized, while healthy peer can claim immediately!
 	retryFailed := parsed[claimResp](t, winnerClient.call("POST", "/api/projects/"+p.Slug+"/sync/auto-create/claim", object{
 		"WorkerID":         winnerID,
 		"TriggerThreshold": 200,
@@ -593,27 +788,32 @@ func TestSyncHAMaintenanceRetiredAssetsAndOfflineAlerts(t *testing.T) {
 	key := f.scoped("group:read", "group:update", "assets:upload")
 
 	// Register two equal peers.
-	for _, id := range []string{"peer-1", "peer-2"} {
-		key.call("POST", "/api/sync/poll", object{
-			"WorkerID": id,
-			"Name":     "机器-" + id,
-			"Targets":  []object{{"Slug": p.Slug, "TargetID": t1, "ExternalKey": "10001@chatroom"}},
-		}, 200)
-	}
+	ep1, tok1 := acquireLease(t, key, "peer-1", p.Slug, t1, "10001@chatroom")
+	key.call("POST", "/api/sync/poll", object{
+		"WorkerID": "peer-2",
+		"Name":     "机器-peer-2",
+		"Targets":  []object{{"Slug": p.Slug, "TargetID": t1, "ExternalKey": "10001@chatroom"}},
+	}, 200)
 
-	// Upload img1 then replace with img2 using 600s grace period.
+	// Upload img1 then replace with img2 -> old asset enters 30-min retired_assets grace queue.
 	b64_1 := base64.StdEncoding.EncodeToString(makeTestPNG(t, 30))
 	b64_2 := base64.StdEncoding.EncodeToString(makeTestPNG(t, 210))
 	r1 := parsed[struct{ Target Target }](t, key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":          t1,
-		"QRImageBase64":     b64_1,
-		"AssetGraceSeconds": 600,
+		"WorkerID":      "peer-1",
+		"TargetID":      t1,
+		"ExternalKey":   "10001@chatroom",
+		"QRImageBase64": b64_1,
+		"LeaseEpoch":    ep1,
+		"LeaseToken":    tok1,
 	}, 200))
 	oldAssetID := strings.TrimPrefix(r1.Target.Image, "/media/")
 	key.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":          t1,
-		"QRImageBase64":     b64_2,
-		"AssetGraceSeconds": 600,
+		"WorkerID":      "peer-1",
+		"TargetID":      t1,
+		"ExternalKey":   "10001@chatroom",
+		"QRImageBase64": b64_2,
+		"LeaseEpoch":    ep1,
+		"LeaseToken":    tok1,
 	}, 200)
 
 	// Console status check shows 2 online peers.
@@ -634,10 +834,10 @@ func TestSyncHAMaintenanceRetiredAssetsAndOfflineAlerts(t *testing.T) {
 	}, 200)
 	now = now.Add(90 * time.Second) // t = +190s: peer-1 offline (>180s), peer-2 online (90s ago)
 	alerts1 := f.app.runSyncMaintenance(context.Background())
-	if len(alerts1) != 1 || !strings.Contains(alerts1[0].Message, "机器-peer-1") || !strings.Contains(alerts1[0].Message, "剩余 1 个在线节点") {
+	if len(alerts1) != 1 || !strings.Contains(alerts1[0].Message, "peer-1") || !strings.Contains(alerts1[0].Message, "剩余 1 个在线节点") {
 		t.Fatalf("expected 1 degraded alert for peer-1, got %+v", alerts1)
 	}
-	// Retired asset still alive before 600s.
+	// Retired asset still alive before 1800s grace expires.
 	f.call("GET", "/media/"+oldAssetID, nil, 200)
 
 	// Running maintenance again immediately does NOT emit duplicate alert.
@@ -645,13 +845,28 @@ func TestSyncHAMaintenanceRetiredAssetsAndOfflineAlerts(t *testing.T) {
 		t.Fatalf("expected no duplicate alert, got %+v", dup)
 	}
 
-	// Advance past 600s: peer-2 also goes offline (all offline alert) AND retired asset is purged!
-	now = now.Add(500 * time.Second)
+	// Advance past 1800s: peer-2 also goes offline (all offline alert) AND retired asset is purged!
+	now = now.Add(time.Duration(syncAssetGraceSeconds) * time.Second)
 	alerts2 := f.app.runSyncMaintenance(context.Background())
 	if len(alerts2) != 1 || !strings.Contains(alerts2[0].Subject, "全部离线") || !strings.Contains(alerts2[0].Message, "机器-peer-2") {
 		t.Fatalf("expected all-offline alert for peer-2, got %+v", alerts2)
 	}
 	f.call("GET", "/media/"+oldAssetID, nil, 404)
+
+	// Deleted project does not appear as a ghost entry in global /api/sync/status.
+	f.call("DELETE", "/api/projects/"+p.Slug, nil, 200)
+	stGhost := parsed[struct {
+		Workers  []syncWorkerStatusView
+		Projects map[string]syncProjectStatusView
+	}](t, f.call("GET", "/api/sync/status", nil, 200))
+	if _, exists := stGhost.Projects[p.Slug]; exists {
+		t.Fatalf("deleted project %s leaked into /api/sync/status: %+v", p.Slug, stGhost.Projects)
+	}
+	for _, w := range stGhost.Workers {
+		if len(w.Slugs) != 0 {
+			t.Fatalf("deleted project slug leaked into worker %s slugs: %+v", w.WorkerID, w.Slugs)
+		}
+	}
 
 	// Admin deletes retired worker record cleanly.
 	f.call("DELETE", "/api/sync/workers/peer-1", nil, 200)

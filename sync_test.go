@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"image"
 	"image/color"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeTestPNG(t *testing.T, shade uint8) []byte {
@@ -136,7 +138,11 @@ func TestMCPSyncGroupTargetSchema(t *testing.T) {
 		t.Fatalf("missing sync_group_target MCP tool")
 	}
 	props := tool.InputSchema["properties"].(map[string]any)
-	for _, field := range []string{"slug", "target_id", "external_key", "member_count", "member_limit", "qr_image_base64", "qr_url", "qr_image_hash"} {
+	for _, field := range []string{
+		"slug", "worker_id", "target_id", "external_key", "member_count", "member_limit",
+		"member_source", "qr_image_base64", "qr_url", "qr_image_hash",
+		"lease_epoch", "lease_token", "auto_create_claim_token",
+	} {
 		if _, exists := props[field]; !exists {
 			t.Fatalf("sync_group_target missing schema property %q", field)
 		}
@@ -147,8 +153,26 @@ func TestMCPSyncGroupTargetSchema(t *testing.T) {
 	}
 }
 
+func acquireLease(t *testing.T, client *fixture, workerID, slug, targetID, externalKey string) (int64, string) {
+	t.Helper()
+	res := parsed[syncPollResponse](t, client.call("POST", "/api/sync/poll", object{
+		"WorkerID": workerID,
+		"Name":     workerID,
+		"Targets": []object{
+			{"Slug": slug, "TargetID": targetID, "ExternalKey": externalKey},
+		},
+	}, 200))
+	if len(res.Targets) != 1 || res.Targets[0].Role != "active" {
+		t.Fatalf("expected active lease for (%s, %s), got %+v", slug, externalKey, res.Targets)
+	}
+	return res.Targets[0].LeaseEpoch, res.Targets[0].LeaseToken
+}
+
 func TestGroupTargetSyncFlow(t *testing.T) {
 	f := setup(t)
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	f.app.now = func() time.Time { return now }
+
 	img1 := makeTestPNG(t, 10)
 	img2 := makeTestPNG(t, 200)
 	b64_1 := base64.StdEncoding.EncodeToString(img1)
@@ -172,20 +196,38 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 	shortProj := f.create(sample("short"))
 	syncKey := f.scoped("group:read", "group:update", "assets:upload", "short:update")
 	syncKey.call("POST", "/api/projects/"+shortProj.Slug+"/targets/sync", object{
-		"TargetID":    shortProj.Targets[0].ID,
-		"MemberCount": 10,
+		"WorkerID":     "worker-1",
+		"TargetID":     shortProj.Targets[0].ID,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  10,
+		"MemberSource": "memory",
+		"LeaseEpoch":   1,
+		"LeaseToken":   "dummy",
 	}, 400)
+
+	// Acquire lease for t1 (10001@chatroom) via /api/sync/poll.
+	epoch1, tok1 := acquireLease(t, syncKey, "worker-1", p.Slug, t1, "10001@chatroom")
 
 	// Missing assets:upload fails when uploading an image, but succeeds for member-count-only sync.
 	noUploadKey := f.scoped("group:update")
 	noUploadKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":      "worker-1",
 		"TargetID":      t1,
+		"ExternalKey":   "10001@chatroom",
 		"MemberCount":   50,
+		"MemberSource":  "memory",
 		"QRImageBase64": b64_1,
+		"LeaseEpoch":    epoch1,
+		"LeaseToken":    tok1,
 	}, 403)
 	noUploadKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"MemberCount": 55,
+		"WorkerID":     "worker-1",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  55,
+		"MemberSource": "memory",
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
 	}, 200)
 
 	// Full sync with image upload succeeds and creates an asset.
@@ -193,17 +235,21 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 		Version         int
 		ImageChanged    bool
 		NeedImageUpload bool
-		DeletedOldAsset string
+		RetiredOldAsset string
 		Target          Target
 	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":      "worker-1",
 		"TargetID":      t1,
 		"ExternalKey":   "10001@chatroom",
 		"MemberCount":   120,
 		"MemberLimit":   200,
+		"MemberSource":  "memory",
 		"QRImageBase64": b64_1,
 		"QRURL":         "https://weixin.qq.com/g/group1_v1",
 		"QRNote":        "该二维码7天内有效",
 		"QRExpiresAt":   f.now().Unix() + 7*86400,
+		"LeaseEpoch":    epoch1,
+		"LeaseToken":    tok1,
 	}, 200))
 	if !res1.ImageChanged || res1.Target.MemberCount != 120 || res1.Target.QRImageHash != hash1 || !strings.HasPrefix(res1.Target.Image, "/media/") {
 		t.Fatalf("unexpected sync result 1: %+v", res1)
@@ -216,9 +262,14 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 		NeedImageUpload bool
 		Target          Target
 	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"MemberCount": 125,
-		"QRImageHash": hash1,
+		"WorkerID":     "worker-1",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  125,
+		"MemberSource": "memory",
+		"QRImageHash":  hash1,
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
 	}, 200))
 	if resHashMatch.ImageChanged || resHashMatch.NeedImageUpload || resHashMatch.Target.MemberCount != 125 {
 		t.Fatalf("unexpected hash-match sync result: %+v", resHashMatch)
@@ -230,29 +281,45 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 		NeedImageUpload bool
 		Target          Target
 	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"MemberCount": 130,
-		"QRImageHash": digestBytes(img2),
+		"WorkerID":     "worker-1",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  130,
+		"MemberSource": "memory",
+		"QRImageHash":  digestBytes(img2),
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
 	}, 200))
 	if resHashMiss.ImageChanged || !resHashMiss.NeedImageUpload || resHashMiss.Target.MemberCount != 130 {
 		t.Fatalf("unexpected hash-miss sync result: %+v", resHashMiss)
 	}
 
-	// Syncing new image replaces asset and deletes old unreferenced asset in the same transaction.
+	// Syncing new image replaces asset and retires old unreferenced asset into grace queue (30m).
 	res2 := parsed[struct {
 		ImageChanged    bool
-		DeletedOldAsset string
+		RetiredOldAsset string
 		Target          Target
 	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":      "worker-1",
 		"TargetID":      t1,
+		"ExternalKey":   "10001@chatroom",
 		"MemberCount":   135,
+		"MemberSource":  "memory",
 		"QRImageBase64": b64_2,
+		"LeaseEpoch":    epoch1,
+		"LeaseToken":    tok1,
 	}, 200))
-	if !res2.ImageChanged || res2.DeletedOldAsset != firstAssetID || res2.Target.Image == res1.Target.Image {
-		t.Fatalf("expected old asset %s deleted on image replacement: %+v", firstAssetID, res2)
+	if !res2.ImageChanged || res2.RetiredOldAsset != firstAssetID || res2.Target.Image == res1.Target.Image {
+		t.Fatalf("expected old asset %s retired on image replacement: %+v", firstAssetID, res2)
 	}
-	f.call("GET", "/media/"+firstAssetID, nil, 404)
+	// Old asset stays readable during 30-min grace period, hidden from /api/assets, and purged after grace expires.
+	f.call("GET", "/media/"+firstAssetID, nil, 200)
 	f.call("GET", res2.Target.Image, nil, 200)
+	for _, a := range parsed[[]Asset](t, f.call("GET", "/api/assets", nil, 200)) {
+		if a.ID == firstAssetID {
+			t.Fatalf("retired asset %s should be hidden from /api/assets", firstAssetID)
+		}
+	}
 
 	// Full project PUT from console preserves synced telemetry on t1.
 	current := f.get(p.Slug)
@@ -275,8 +342,13 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 	resFull := parsed[struct {
 		ReachedMemberLimit bool
 	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
-		"TargetID":    t1,
-		"MemberCount": 200,
+		"WorkerID":     "worker-1",
+		"TargetID":     t1,
+		"ExternalKey":  "10001@chatroom",
+		"MemberCount":  200,
+		"MemberSource": "memory",
+		"LeaseEpoch":   epoch1,
+		"LeaseToken":   tok1,
 	}, 200))
 	if !resFull.ReachedMemberLimit {
 		t.Fatalf("expected ReachedMemberLimit=true")
@@ -291,20 +363,30 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 		t.Fatalf("expected sticky visitor switched to t2 after t1 reached member limit, status=%d", w2.Code)
 	}
 
-	// CreateIfMissing by ExternalKey using QRURL generates a PNG asset and leaves Target.URL empty.
+	// CreateIfMissing by ExternalKey under acquired lease generates a PNG asset and leaves Target.URL empty.
+	epoch3, tok3 := acquireLease(t, syncKey, "worker-1", p.Slug, "", "10003@chatroom")
 	resNew := parsed[struct {
 		Created      bool
 		ImageChanged bool
 		Target       Target
 	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":        "worker-1",
 		"ExternalKey":     "10003@chatroom",
 		"CreateIfMissing": true,
 		"Label":           "3群",
 		"MemberCount":     12,
 		"MemberLimit":     200,
+		"MemberSource":    "memory",
 		"QRURL":           "https://weixin.qq.com/g/group3",
+		"LeaseEpoch":      epoch3,
+		"LeaseToken":      tok3,
 	}, 200))
 	if !resNew.Created || !resNew.ImageChanged || resNew.Target.URL != "" || !strings.HasPrefix(resNew.Target.Image, "/media/") {
 		t.Fatalf("unexpected CreateIfMissing result: %+v", resNew)
 	}
+
+	// Advance past 30-min grace period and verify retired asset is physically deleted.
+	now = now.Add(time.Duration(syncAssetGraceSeconds+10) * time.Second)
+	f.app.runSyncMaintenance(context.Background())
+	f.call("GET", "/media/"+firstAssetID, nil, 404)
 }

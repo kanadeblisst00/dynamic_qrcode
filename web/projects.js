@@ -150,7 +150,7 @@ async function openSyncNodesModal(c, onChanged) {
                     ${w.Slugs?.length ? `<small>托管项目：${esc(w.Slugs.join('、'))}</small>` : ''}
                     ${w.LastError ? `<small class="off">最近异常：${esc(w.LastError)}</small>` : ''}
                   </span>
-                  <button type="button" class="danger" data-del-worker="${esc(w.WorkerID)}">移除</button>
+                  <button type="button" class="danger" data-del-worker="${esc(w.WorkerID)}" data-del-name="${esc(w.Name || w.WorkerID)}">移除</button>
                 </div>`,
               )
               .join('')
@@ -159,7 +159,8 @@ async function openSyncNodesModal(c, onChanged) {
     for (const btn of $$('[data-del-worker]', body)) {
       bindAction(btn, async () => {
         const wid = btn.dataset.delWorker
-        if (!(await confirmModal('移除同步节点', `确认移除节点「${wid}」及其当前租约记录？如插件仍在运行，下次心跳会重新注册。`, '确认移除'))) return
+        const wname = btn.dataset.delName || wid
+        if (!(await confirmModal('移除同步节点', `确认移除节点「${wname}」及其当前租约记录？如插件仍在运行，下次心跳会重新注册。`, '确认移除'))) return
         await api('sync/workers/' + encodeURIComponent(wid), 'DELETE')
         toast('同步节点已移除', 'ok')
         if (onChanged) await onChanged()
@@ -386,7 +387,7 @@ async function detail(c, p) {
     `<h3>${esc(x.Title)}</h3><p>累计 ${x.Hits} 次 · 今日 ${x.Today} 次 · 互动 ${x.Actions} 次</p>
  ${(x.Targets || [])
    .map((t, i) => {
-     const leaseHolder = leaseByKey.get(t.ExternalKey) || leaseByKey.get('target:' + t.ID) || t.SyncedBy
+     const leaseHolder = leaseByKey.get(t.ExternalKey) || t.SyncedBy
      return `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${t.AutoManaged ? '<span class="pill info">自动同步</span> ' : ''}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}${x.Kind === 'group' && (t.MemberUpdatedAt || t.MemberLimit) ? ` · 群人数 ${t.MemberCount}${t.MemberLimit ? '/' + t.MemberLimit : ''}` : ''}${leaseHolder ? ` · 节点 ${esc(leaseHolder)}` : ''}</small><button type="button" data-reset="${t.ID}">清零</button></div>`
    })
    .join('')}

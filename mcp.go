@@ -905,40 +905,52 @@ func buildMCPTools() []mcpTool {
 		},
 		{
 			Name:        "sync_group_target",
-			Description: "原子同步群活码单个子目标的二维码图片/链接与真实群人数，支持自动回收旧素材与按人数上限切群。",
+			Description: "原子同步群活码单个子目标的二维码图片/链接与真实群人数（需携带协调节点标识与目标租约或自动建群票据），支持旧素材 30 分钟宽限延迟回收与按人数上限切群。",
 			InputSchema: objSchema(map[string]any{
-				"slug":              map[string]any{"type": "string", "description": "群活码项目短码"},
-				"target_id":         map[string]any{"type": "string", "description": "已有目标 ID（与 external_key 二选一）"},
-				"external_key":      map[string]any{"type": "string", "description": "外部群标识（如 xxx@chatroom）"},
-				"create_if_missing": map[string]any{"type": "boolean", "description": "未匹配到目标时是否自动追加新子目标"},
-				"label":             map[string]any{"type": "string", "description": "可选，同步目标名称"},
-				"group":             map[string]any{"type": "string", "description": "可选，分组标签名称"},
-				"member_count":      map[string]any{"type": "integer", "minimum": 0, "description": "当前真实群人数"},
-				"member_limit":      map[string]any{"type": "integer", "minimum": 0, "description": "群人数上限（0 表示不按人数切群）"},
-				"qr_image_base64":   map[string]any{"type": "string", "description": "群二维码图片 base64（JPG/PNG/GIF）"},
-				"qr_url":            map[string]any{"type": "string", "description": "群二维码短链（未提供图片时服务端自动生成二维码 PNG）"},
-				"qr_image_hash":     map[string]any{"type": "string", "description": "可选，图片 SHA-256，用于判重免重传"},
-				"qr_note":           map[string]any{"type": "string", "description": "可选，二维码有效期说明"},
-				"qr_expires_at":     map[string]any{"type": "integer", "minimum": 0, "description": "可选，二维码预计过期时间戳（Unix 秒）"},
-				"cleanup_old_asset": map[string]any{"type": "boolean", "description": "替换二维码后是否自动删除未被引用的旧素材（默认 true）"},
-			}, "slug"),
+				"slug":                   map[string]any{"type": "string", "description": "群活码项目短码"},
+				"worker_id":              map[string]any{"type": "string", "description": "同步节点标识"},
+				"external_key":           map[string]any{"type": "string", "description": "外部群标识（如 xxx@chatroom，必填且为租约主键）"},
+				"target_id":              map[string]any{"type": "string", "description": "可选，已有目标 ID"},
+				"create_if_missing":      map[string]any{"type": "boolean", "description": "未匹配到目标时是否自动追加新子目标"},
+				"label":                  map[string]any{"type": "string", "description": "可选，同步目标名称"},
+				"group":                  map[string]any{"type": "string", "description": "可选，分组标签名称"},
+				"member_count":           map[string]any{"type": "integer", "minimum": 0, "description": "当前真实群人数"},
+				"member_limit":           map[string]any{"type": "integer", "minimum": 0, "description": "群人数上限（0 表示不按人数切群）"},
+				"member_source":          map[string]any{"type": "string", "enum": []string{"memory", "database"}, "description": "群人数来源（传入 member_count 时必填）"},
+				"qr_image_base64":        map[string]any{"type": "string", "description": "群二维码图片 base64（JPG/PNG/GIF）"},
+				"qr_url":                 map[string]any{"type": "string", "description": "群二维码短链（未提供图片时服务端自动生成二维码 PNG）"},
+				"qr_image_hash":          map[string]any{"type": "string", "description": "可选，图片 SHA-256，用于判重免重传"},
+				"qr_note":                map[string]any{"type": "string", "description": "可选，二维码有效期说明"},
+				"qr_expires_at":          map[string]any{"type": "integer", "minimum": 0, "description": "可选，二维码预计过期时间戳（Unix 秒）"},
+				"cleanup_old_asset":      map[string]any{"type": "boolean", "description": "替换二维码后是否将未引用旧素材转入 30 分钟宽限延迟回收队列（默认 true）"},
+				"lease_epoch":            map[string]any{"type": "integer", "minimum": 1, "description": "常规同步必填：来自 /api/sync/poll 的租约围栏号"},
+				"lease_token":            map[string]any{"type": "string", "description": "常规同步必填：来自 /api/sync/poll 的租约令牌"},
+				"auto_create_claim_token": map[string]any{"type": "string", "description": "提交自动建群时必填（与租约二选一）：来自 /sync/auto-create/claim 的建群票据"},
+				"auto_create_group_name":  map[string]any{"type": "string", "description": "可选，自动建群作用域分组名"},
+			}, "slug", "worker_id", "external_key"),
 			AllScopes: []string{"group:update"},
 			Run: func(c mcpCallContext, raw json.RawMessage) (any, *rpcError) {
 				var in struct {
-					Slug            string  `json:"slug"`
-					TargetID        string  `json:"target_id"`
-					ExternalKey     string  `json:"external_key"`
-					CreateIfMissing bool    `json:"create_if_missing"`
-					Label           *string `json:"label"`
-					Group           *string `json:"group"`
-					MemberCount     *int    `json:"member_count"`
-					MemberLimit     *int    `json:"member_limit"`
-					QRImageBase64   *string `json:"qr_image_base64"`
-					QRURL           *string `json:"qr_url"`
-					QRImageHash     *string `json:"qr_image_hash"`
-					QRNote          *string `json:"qr_note"`
-					QRExpiresAt     *int64  `json:"qr_expires_at"`
-					CleanupOldAsset *bool   `json:"cleanup_old_asset"`
+					Slug                 string  `json:"slug"`
+					WorkerID             string  `json:"worker_id"`
+					TargetID             string  `json:"target_id"`
+					ExternalKey          string  `json:"external_key"`
+					CreateIfMissing      bool    `json:"create_if_missing"`
+					Label                *string `json:"label"`
+					Group                *string `json:"group"`
+					MemberCount          *int    `json:"member_count"`
+					MemberLimit          *int    `json:"member_limit"`
+					MemberSource         string  `json:"member_source"`
+					QRImageBase64        *string `json:"qr_image_base64"`
+					QRURL                *string `json:"qr_url"`
+					QRImageHash          *string `json:"qr_image_hash"`
+					QRNote               *string `json:"qr_note"`
+					QRExpiresAt          *int64  `json:"qr_expires_at"`
+					CleanupOldAsset      *bool   `json:"cleanup_old_asset"`
+					LeaseEpoch           *int64  `json:"lease_epoch"`
+					LeaseToken           string  `json:"lease_token"`
+					AutoCreateClaimToken string  `json:"auto_create_claim_token"`
+					AutoCreateGroupName  *string `json:"auto_create_group_name"`
 				}
 				if err := decodeToolArgs(raw, &in); err != nil {
 					return nil, err
@@ -948,19 +960,25 @@ func buildMCPTools() []mcpTool {
 					return nil, rpcErr
 				}
 				payload := targetSyncInput{
-					TargetID:        in.TargetID,
-					ExternalKey:     in.ExternalKey,
-					CreateIfMissing: in.CreateIfMissing,
-					Label:           in.Label,
-					Group:           in.Group,
-					MemberCount:     in.MemberCount,
-					MemberLimit:     in.MemberLimit,
-					QRImageBase64:   in.QRImageBase64,
-					QRURL:           in.QRURL,
-					QRImageHash:     in.QRImageHash,
-					QRNote:          in.QRNote,
-					QRExpiresAt:     in.QRExpiresAt,
-					CleanupOldAsset: in.CleanupOldAsset,
+					WorkerID:             in.WorkerID,
+					TargetID:             in.TargetID,
+					ExternalKey:          in.ExternalKey,
+					CreateIfMissing:      in.CreateIfMissing,
+					Label:                in.Label,
+					Group:                in.Group,
+					MemberCount:          in.MemberCount,
+					MemberLimit:          in.MemberLimit,
+					MemberSource:         in.MemberSource,
+					QRImageBase64:        in.QRImageBase64,
+					QRURL:                in.QRURL,
+					QRImageHash:          in.QRImageHash,
+					QRNote:               in.QRNote,
+					QRExpiresAt:          in.QRExpiresAt,
+					CleanupOldAsset:      in.CleanupOldAsset,
+					LeaseEpoch:           in.LeaseEpoch,
+					LeaseToken:           in.LeaseToken,
+					AutoCreateClaimToken: in.AutoCreateClaimToken,
+					AutoCreateGroupName:  in.AutoCreateGroupName,
 				}
 				status, body := invokeJSON(c, http.MethodPost, "/api/projects/"+escSlug+"/targets/sync", payload)
 				return mcpAPIResult(status, body), nil

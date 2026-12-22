@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -22,11 +21,11 @@ const (
 	syncAutoCreateLeaseTTL    = 120
 	syncMinAutoCreateLeaseTTL = 30
 	syncMaxAutoCreateLeaseTTL = 300
+	syncAssetGraceSeconds     = 1800
 	syncLeasePruneAge         = 86400
 	syncMaxPollTargets        = 200
 	syncMaxPollSlugs          = 50
 	syncMaxYieldItems         = 200
-	syncMaxAssetGraceSeconds  = 86400
 	syncMaxPenaltySeconds     = 86400
 )
 
@@ -72,6 +71,7 @@ type syncPollInput struct {
 	RuleDigest       string           `json:"RuleDigest"`
 	LastError        string           `json:"LastError"`
 	LeaseTTL         int              `json:"LeaseTTL"`
+	ForceClaim       bool             `json:"ForceClaim"`
 	Targets          []syncPollTarget `json:"Targets"`
 	AutoCreateScopes []syncPollScope  `json:"AutoCreateScopes"`
 }
@@ -227,6 +227,15 @@ type syncProjectStatusView struct {
 	AutoCreateStates []syncAutoCreateSnapshot `json:"AutoCreateStates"`
 }
 
+type verifiedAutoCreateClaim struct {
+	active        bool
+	groupName     string
+	alreadyCommit bool
+	curNext       int
+	curCount      int
+	inFlightIdx   int
+}
+
 func hasControlRune(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
@@ -248,38 +257,33 @@ func sanitizeSyncText(raw string, maxRunes int, msg string) string {
 	return s
 }
 
-func resolveTargetInProject(p Project, targetID, externalKey string) (Target, bool) {
-	if targetID != "" {
-		for _, t := range p.Targets {
-			if t.ID == targetID {
-				return t, true
-			}
-		}
-		return Target{}, false
-	}
-	if externalKey != "" {
-		for _, t := range p.Targets {
-			if t.ExternalKey == externalKey {
-				return t, true
-			}
-		}
-	}
-	return Target{}, false
+func validateExternalKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	require(key != "" && len(key) <= 256 && !hasControlRune(key), "请提供有效的外部群标识 ExternalKey")
+	return key
 }
 
-func canonicalTargetScopeKey(p Project, targetID, externalKey string) string {
-	targetID = strings.TrimSpace(targetID)
-	externalKey = strings.TrimSpace(externalKey)
-	if externalKey != "" {
-		return externalKey
+// inspectTargetBinding validates (TargetID, ExternalKey) consistency against project targets.
+// ExternalKey is always the single canonical scope key for target leases.
+func inspectTargetBinding(p Project, targetID, externalKey string) (idx int, errCode, errMsg string) {
+	if externalKey == "" {
+		return -1, "invalid_external_key", "请提供有效的外部群标识 ExternalKey"
 	}
+	extIdx := slices.IndexFunc(p.Targets, func(t Target) bool { return t.ExternalKey == externalKey })
 	if targetID != "" {
-		if t, ok := resolveTargetInProject(p, targetID, ""); ok && strings.TrimSpace(t.ExternalKey) != "" {
-			return strings.TrimSpace(t.ExternalKey)
+		idIdx := slices.IndexFunc(p.Targets, func(t Target) bool { return t.ID == targetID })
+		if idIdx < 0 {
+			return -1, "target_not_found", "目标不存在"
 		}
-		return "target:" + targetID
+		if cur := p.Targets[idIdx].ExternalKey; cur != "" && cur != externalKey {
+			return -1, "external_key_mismatch", "目标已绑定其他外部群标识"
+		}
+		if extIdx >= 0 && extIdx != idIdx {
+			return -1, "duplicate_external_key", "该外部群标识已绑定至项目内的其他目标"
+		}
+		return idIdx, "", ""
 	}
-	return ""
+	return extIdx, "", ""
 }
 
 func makeSyncTargetSnapshot(t Target, liveAssets map[string]bool) syncTargetSnapshot {
@@ -326,10 +330,11 @@ func (q *request) loginSyncControl(scope string) {
 	var quota, used int64
 	ok := found(q.row(`SELECT u.id,u.name,u.email,u.team,u.admin,u.disabled,u.expires,
 		g.modules,g.quota,g.link_quota,g.max_visits,
-		coalesce(array_to_string(t.scopes,','),'legacy'),
+		coalesce(array_to_string(t.scopes,','),''),
 		coalesce(t.parent_hash,''), t.quota, t.used
 		FROM users u JOIN teams g ON g.id=u.team JOIN tokens t ON t.owner=u.id
 		WHERE t.kind='api' AND t.hash=$1
+		  AND t.scopes IS NOT NULL
 		  AND (t.expires=0 OR t.expires>$2)
 		  AND (t.ip='' OR t.ip=$3)
 		  AND NOT u.disabled
@@ -359,9 +364,7 @@ func (q *request) loginSyncControl(scope string) {
 	q.apiKey = true
 	q.keyHash = hash
 	q.skipAudit = true
-	if rawScopes == "legacy" {
-		q.scopes = legacyScopes(q.user)
-	} else if rawScopes != "" {
+	if rawScopes != "" {
 		q.scopes = strings.Split(rawScopes, ",")
 	}
 	allowed := q.user.grants()
@@ -430,6 +433,74 @@ func detectConfigDrift(workers []syncWorkerRecord, slug string) (onlineCount int
 	return onlineCount, drift
 }
 
+// acquireOrReadTargetLease atomically claims/renews a target lease without writing
+// MVCC dead tuples when another healthy peer already holds the lease.
+func (q *request) acquireOrReadTargetLease(slug, scopeKey, workerID, workerName string, workerNames map[string]string, now, expiresAt int64, forceClaim bool) (role string, epoch int64, leaseTok string, leaseExp int64, holderID, holderName string) {
+	for attempt := 0; attempt < 2; attempt++ {
+		candidateToken := token(16)
+		var stmt string
+		if forceClaim {
+			stmt = `INSERT INTO sync_leases(owner,slug,scope_kind,scope_key,holder_id,epoch,lease_token,acquired_at,renewed_at,expires_at)
+				VALUES($1,$2,'target',$3,$4,1,$5,$6,$6,$7)
+				ON CONFLICT (owner,slug,scope_kind,scope_key) DO UPDATE SET
+					holder_id = EXCLUDED.holder_id,
+					epoch = CASE
+						WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.epoch
+						ELSE sync_leases.epoch + 1
+					END,
+					lease_token = CASE
+						WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.lease_token
+						ELSE EXCLUDED.lease_token
+					END,
+					acquired_at = CASE
+						WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.acquired_at
+						ELSE $6
+					END,
+					renewed_at = $6,
+					expires_at = $7
+				RETURNING holder_id,epoch,lease_token,expires_at`
+		} else {
+			stmt = `INSERT INTO sync_leases(owner,slug,scope_kind,scope_key,holder_id,epoch,lease_token,acquired_at,renewed_at,expires_at)
+				VALUES($1,$2,'target',$3,$4,1,$5,$6,$6,$7)
+				ON CONFLICT (owner,slug,scope_kind,scope_key) DO UPDATE SET
+					holder_id = EXCLUDED.holder_id,
+					epoch = CASE
+						WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.epoch
+						ELSE sync_leases.epoch + 1
+					END,
+					lease_token = CASE
+						WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.lease_token
+						ELSE EXCLUDED.lease_token
+					END,
+					acquired_at = CASE
+						WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.acquired_at
+						ELSE $6
+					END,
+					renewed_at = $6,
+					expires_at = $7
+				WHERE sync_leases.holder_id = EXCLUDED.holder_id OR sync_leases.expires_at <= $6
+				RETURNING holder_id,epoch,lease_token,expires_at`
+		}
+		if found(q.row(stmt, q.user.ID, slug, scopeKey, workerID, candidateToken, now, expiresAt).Scan(&holderID, &epoch, &leaseTok, &leaseExp)) {
+			return "active", epoch, leaseTok, leaseExp, holderID, workerName
+		}
+		// Conflict with another live holder: read holder without modifying the row.
+		if found(q.row(`SELECT holder_id,expires_at FROM sync_leases
+			WHERE owner=$1 AND slug=$2 AND scope_kind='target' AND scope_key=$3`,
+			q.user.ID, slug, scopeKey).Scan(&holderID, &leaseExp)) {
+			if leaseExp <= now && attempt == 0 {
+				continue
+			}
+			hName := workerNames[holderID]
+			if hName == "" {
+				hName = holderID
+			}
+			return "standby", 0, "", leaseExp, holderID, hName
+		}
+	}
+	return "standby", 0, "", 0, "", ""
+}
+
 func (q *request) syncPoll() {
 	q.loginSyncControl("group:update")
 	var in syncPollInput
@@ -471,7 +542,7 @@ func (q *request) syncPoll() {
 		in.Targets[i].Slug = addSlug(in.Targets[i].Slug)
 		in.Targets[i].TargetID = strings.TrimSpace(in.Targets[i].TargetID)
 		in.Targets[i].ExternalKey = strings.TrimSpace(in.Targets[i].ExternalKey)
-		require(len(in.Targets[i].TargetID) <= 64 && len(in.Targets[i].ExternalKey) <= 256, "目标标识长度超出限制")
+		require(len(in.Targets[i].TargetID) <= 64 && len(in.Targets[i].ExternalKey) <= 256 && !hasControlRune(in.Targets[i].ExternalKey), "目标标识格式或长度无效")
 	}
 	for i := range in.AutoCreateScopes {
 		in.AutoCreateScopes[i].Slug = addSlug(in.AutoCreateScopes[i].Slug)
@@ -573,21 +644,29 @@ func (q *request) syncPoll() {
 		rs.Close()
 	}
 
-	// Deduplicate and sort lease keys to guarantee deadlock-free lock ordering.
+	// Validate each requested target binding, then deduplicate and sort lease keys
+	// lexicographically to guarantee deadlock-free PostgreSQL lock ordering.
+	type resolvedItem struct {
+		key       leaseKey
+		targetIdx int
+		invalid   string
+	}
+	resolved := make([]resolvedItem, len(in.Targets))
 	keyOrder := make([]leaseKey, 0, len(in.Targets))
 	seenKey := map[leaseKey]bool{}
-	itemKeys := make([]leaseKey, len(in.Targets))
 	for i, item := range in.Targets {
 		p, ok := projectsBySlug[item.Slug]
 		if !ok {
+			resolved[i] = resolvedItem{targetIdx: -1, invalid: "项目不存在或非群活码"}
 			continue
 		}
-		sk := canonicalTargetScopeKey(p, item.TargetID, item.ExternalKey)
-		if sk == "" {
+		tIdx, _, errMsg := inspectTargetBinding(p, item.TargetID, item.ExternalKey)
+		if errMsg != "" {
+			resolved[i] = resolvedItem{targetIdx: -1, invalid: errMsg}
 			continue
 		}
-		k := leaseKey{slug: item.Slug, scopeKey: sk}
-		itemKeys[i] = k
+		k := leaseKey{slug: item.Slug, scopeKey: item.ExternalKey}
+		resolved[i] = resolvedItem{key: k, targetIdx: tIdx}
 		if !seenKey[k] {
 			seenKey[k] = true
 			keyOrder = append(keyOrder, k)
@@ -618,16 +697,20 @@ func (q *request) syncPoll() {
 		if penMap != nil {
 			myPenalty = penMap[workerID]
 		}
-		if myPenalty > now && otherHealthyPeersForSlug(workers, k.slug, workerID, penMap) > 0 {
+		if !in.ForceClaim && myPenalty > now && otherHealthyPeersForSlug(workers, k.slug, workerID, penMap) > 0 {
 			var holderID string
 			var exp int64
 			if found(q.row(`SELECT holder_id,expires_at FROM sync_leases
 				WHERE owner=$1 AND slug=$2 AND scope_kind='target' AND scope_key=$3 AND expires_at>$4`,
 				q.user.ID, k.slug, k.scopeKey, now).Scan(&holderID, &exp)) {
+				hName := workerNames[holderID]
+				if hName == "" {
+					hName = holderID
+				}
 				outcomes[k] = leaseOutcome{
 					role:         "penalized",
 					holderID:     holderID,
-					holderName:   workerNames[holderID],
+					holderName:   hName,
 					expiresAt:    exp,
 					penaltyUntil: myPenalty,
 				}
@@ -640,91 +723,42 @@ func (q *request) syncPoll() {
 			continue
 		}
 
-		candidateToken := token(16)
-		var holderID, leaseTok string
-		var epoch, leaseExp int64
-		check(q.row(`INSERT INTO sync_leases(owner,slug,scope_kind,scope_key,holder_id,epoch,lease_token,acquired_at,renewed_at,expires_at)
-			VALUES($1,$2,'target',$3,$4,1,$5,$6,$6,$7)
-			ON CONFLICT (owner,slug,scope_kind,scope_key) DO UPDATE SET
-				holder_id = CASE
-					WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.holder_id
-					WHEN sync_leases.expires_at <= $6 THEN EXCLUDED.holder_id
-					ELSE sync_leases.holder_id
-				END,
-				epoch = CASE
-					WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.epoch
-					WHEN sync_leases.expires_at <= $6 THEN sync_leases.epoch + 1
-					ELSE sync_leases.epoch
-				END,
-				lease_token = CASE
-					WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.lease_token
-					WHEN sync_leases.expires_at <= $6 THEN EXCLUDED.lease_token
-					ELSE sync_leases.lease_token
-				END,
-				acquired_at = CASE
-					WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN sync_leases.acquired_at
-					WHEN sync_leases.expires_at <= $6 THEN $6
-					ELSE sync_leases.acquired_at
-				END,
-				renewed_at = CASE
-					WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN $6
-					WHEN sync_leases.expires_at <= $6 THEN $6
-					ELSE sync_leases.renewed_at
-				END,
-				expires_at = CASE
-					WHEN sync_leases.holder_id = EXCLUDED.holder_id AND sync_leases.expires_at > $6 THEN $7
-					WHEN sync_leases.expires_at <= $6 THEN $7
-					ELSE sync_leases.expires_at
-				END
-			RETURNING holder_id,epoch,lease_token,expires_at`,
-			q.user.ID, k.slug, k.scopeKey, workerID, candidateToken, now, expiresAt).Scan(&holderID, &epoch, &leaseTok, &leaseExp))
-
-		if holderID == workerID {
-			outcomes[k] = leaseOutcome{
-				role:       "active",
-				epoch:      epoch,
-				token:      leaseTok,
-				expiresAt:  leaseExp,
-				holderID:   holderID,
-				holderName: name,
-			}
-		} else {
-			outcomes[k] = leaseOutcome{
-				role:       "standby",
-				expiresAt:  leaseExp,
-				holderID:   holderID,
-				holderName: workerNames[holderID],
-			}
+		role, epoch, leaseTok, leaseExp, holderID, holderName := q.acquireOrReadTargetLease(
+			k.slug, k.scopeKey, workerID, name, workerNames, now, expiresAt, in.ForceClaim,
+		)
+		if in.ForceClaim && role == "active" && myPenalty > now {
+			q.exec(`DELETE FROM sync_penalties
+				WHERE owner=$1 AND slug=$2 AND scope_kind='target' AND scope_key=$3 AND worker_id=$4`,
+				q.user.ID, k.slug, k.scopeKey, workerID)
+		}
+		outcomes[k] = leaseOutcome{
+			role:       role,
+			epoch:      epoch,
+			token:      leaseTok,
+			expiresAt:  leaseExp,
+			holderID:   holderID,
+			holderName: holderName,
 		}
 	}
 
 	targetResults := make([]syncPollTargetResult, len(in.Targets))
 	for i, item := range in.Targets {
-		p, ok := projectsBySlug[item.Slug]
-		if !ok {
+		resItem := resolved[i]
+		if resItem.invalid != "" {
 			targetResults[i] = syncPollTargetResult{
 				Slug:        item.Slug,
 				TargetID:    item.TargetID,
 				ExternalKey: item.ExternalKey,
 				Role:        "invalid",
-				Error:       "项目不存在或非群活码",
+				Error:       resItem.invalid,
 			}
 			continue
 		}
-		k := itemKeys[i]
-		if k.scopeKey == "" {
-			targetResults[i] = syncPollTargetResult{
-				Slug:  item.Slug,
-				Role:  "invalid",
-				Error: "请提供目标编号或外部群标识",
-			}
-			continue
-		}
-		out := outcomes[k]
-		t, foundTarget := resolveTargetInProject(p, item.TargetID, item.ExternalKey)
+		p := projectsBySlug[item.Slug]
+		out := outcomes[resItem.key]
 		var snap syncTargetSnapshot
-		if foundTarget {
-			snap = makeSyncTargetSnapshot(t, liveAssets)
+		if resItem.targetIdx >= 0 {
+			snap = makeSyncTargetSnapshot(p.Targets[resItem.targetIdx], liveAssets)
 		} else {
 			snap = syncTargetSnapshot{
 				TargetID:    item.TargetID,
@@ -736,7 +770,7 @@ func (q *request) syncPoll() {
 			Slug:         item.Slug,
 			TargetID:     item.TargetID,
 			ExternalKey:  item.ExternalKey,
-			ScopeKey:     k.scopeKey,
+			ScopeKey:     resItem.key.scopeKey,
 			Role:         out.role,
 			LeaseEpoch:   out.epoch,
 			LeaseToken:   out.token,
@@ -799,7 +833,6 @@ func (q *request) syncPoll() {
 
 	peerViews := make([]syncPeerInfo, 0, len(workers))
 	for _, w := range workers {
-		// Return online peers (plus self) sharing at least one managed slug, or all if no slugs requested.
 		relevant := len(validSlugs) == 0 || w.WorkerID == workerID
 		if !relevant {
 			for _, s := range validSlugs {
@@ -847,9 +880,6 @@ func (q *request) syncYield() {
 
 	var released, penalized int64
 	if in.LeavesAll {
-		res := q.exec("DELETE FROM sync_leases WHERE owner=$1 AND holder_id=$2", q.user.ID, workerID)
-		n, _ := res.RowsAffected()
-		released += n
 		var rawMeta string
 		if found(q.row("SELECT meta FROM sync_workers WHERE owner=$1 AND worker_id=$2 FOR UPDATE", q.user.ID, workerID).Scan(&rawMeta)) {
 			var meta syncWorkerMeta
@@ -857,9 +887,12 @@ func (q *request) syncYield() {
 			if reason != "" {
 				meta.LastError = reason
 			}
-			q.exec("UPDATE sync_workers SET status='offline', last_seen_at=$3, meta=$4 WHERE owner=$1 AND worker_id=$2",
+			q.exec("UPDATE sync_workers SET status='offline', last_seen_at=$3, offline_notified_at=$3, meta=$4 WHERE owner=$1 AND worker_id=$2",
 				q.user.ID, workerID, now, encode(meta))
 		}
+		res := q.exec("DELETE FROM sync_leases WHERE owner=$1 AND holder_id=$2", q.user.ID, workerID)
+		n, _ := res.RowsAffected()
+		released += n
 	}
 
 	if len(in.Items) > 0 {
@@ -892,11 +925,11 @@ func (q *request) syncYield() {
 				scopeKind = "target"
 			}
 			require(scopeKind == "target" || scopeKind == "auto_create", "无效的让权作用域类型")
-			scopeKey := strings.TrimSpace(item.ScopeKey)
+			var scopeKey string
 			if scopeKind == "target" {
-				require(scopeKey != "" && len(scopeKey) <= 256, "目标让权标识无效")
+				scopeKey = validateExternalKey(item.ScopeKey)
 			} else {
-				scopeKey = sanitizeSyncText(scopeKey, 40, "分组名称不能超过 40 字")
+				scopeKey = sanitizeSyncText(item.ScopeKey, 40, "分组名称不能超过 40 字")
 			}
 			itemReason := sanitizeSyncText(item.Reason, 500, "让权原因过长")
 			if itemReason == "" {
@@ -993,6 +1026,11 @@ func (q *request) syncAutoCreateClaim() {
 	q.auditTarget = p.Slug
 	if groupName != "" {
 		q.auditTarget += "/" + groupName
+	}
+
+	if p.Disabled || (p.Expires > 0 && p.Expires <= now) {
+		q.send(object{"Granted": false, "Reason": "project_inactive", "ServerNow": now})
+		return
 	}
 
 	matching := matchingAutoCreateTargets(p, groupName)
@@ -1204,16 +1242,35 @@ func (q *request) syncStatus() {
 	q.need("group:read")
 
 	filterSlug := strings.TrimSpace(q.r.URL.Query().Get("slug"))
+	existingGroupSlugs := map[string]bool{}
 	if filterSlug != "" {
 		p := q.owned(filterSlug)
 		require(p.Kind == "group", "仅群活码支持查看同步节点")
+		existingGroupSlugs[filterSlug] = true
+	} else {
+		rs := q.rows("SELECT slug FROM projects WHERE owner=$1 AND kind='group'", q.user.ID)
+		for rs.Next() {
+			var s string
+			check(rs.Scan(&s))
+			existingGroupSlugs[s] = true
+		}
+		check(rs.Err())
+		rs.Close()
 	}
 
 	now := q.unix()
 	workers := q.loadOwnerWorkers(now)
 	workerNames := make(map[string]string, len(workers))
-	for _, w := range workers {
-		workerNames[w.WorkerID] = w.Name
+	for i := range workers {
+		// Filter out deleted projects from stale offline worker metadata.
+		filtered := make([]string, 0, len(workers[i].Meta.Slugs))
+		for _, s := range workers[i].Meta.Slugs {
+			if existingGroupSlugs[s] {
+				filtered = append(filtered, s)
+			}
+		}
+		workers[i].Meta.Slugs = filtered
+		workerNames[workers[i].WorkerID] = workers[i].Name
 	}
 
 	leaseCounts := map[string]int{}
@@ -1280,10 +1337,14 @@ func (q *request) syncStatus() {
 			}
 		}
 		for s := range leasesBySlug {
-			slugSet[s] = true
+			if existingGroupSlugs[s] {
+				slugSet[s] = true
+			}
 		}
 		for s := range acBySlug {
-			slugSet[s] = true
+			if existingGroupSlugs[s] {
+				slugSet[s] = true
+			}
 		}
 	}
 
@@ -1361,12 +1422,12 @@ func (q *request) deleteSyncWorker() {
 	q.allow("group")
 	q.need("group:update")
 	workerID := validateSyncWorkerID(q.r.PathValue("id"))
-	q.exec("DELETE FROM sync_leases WHERE owner=$1 AND holder_id=$2", q.user.ID, workerID)
-	q.exec("DELETE FROM sync_penalties WHERE owner=$1 AND worker_id=$2", q.user.ID, workerID)
 	res := q.exec("DELETE FROM sync_workers WHERE owner=$1 AND worker_id=$2", q.user.ID, workerID)
 	if n, _ := res.RowsAffected(); n == 0 {
 		fail(404, "同步节点不存在")
 	}
+	q.exec("DELETE FROM sync_leases WHERE owner=$1 AND holder_id=$2", q.user.ID, workerID)
+	q.exec("DELETE FROM sync_penalties WHERE owner=$1 AND worker_id=$2", q.user.ID, workerID)
 	q.auditTarget = workerID
 	q.send(object{"Deleted": workerID})
 }
@@ -1492,7 +1553,6 @@ func (a *app) detectOfflineWorkers(ctx context.Context, now int64) []syncOffline
 		if len(r.meta.Slugs) == 0 {
 			continue
 		}
-		// Load remaining online peers for this owner.
 		var remainingSlugs [][]string
 		peerRows, err := tx.QueryContext(ctx, `SELECT meta FROM sync_workers
 			WHERE owner=$1 AND status <> 'offline' AND last_seen_at > $2`, r.owner, cutoff)
@@ -1561,31 +1621,67 @@ func (a *app) detectOfflineWorkers(ctx context.Context, now int64) []syncOffline
 	return alerts
 }
 
-// verifySyncTargetLease checks fencing token (when supplied) and extends the lease inside syncTarget's transaction.
-func (q *request) verifySyncTargetLease(p Project, in targetSyncInput, now int64) (workerDisplay string) {
-	if in.WorkerID != "" {
-		validateSyncWorkerID(in.WorkerID)
-		var wName string
-		if found(q.row("SELECT name FROM sync_workers WHERE owner=$1 AND worker_id=$2", q.user.ID, in.WorkerID).Scan(&wName)) && wName != "" {
-			workerDisplay = wName
-		} else {
-			workerDisplay = in.WorkerID
+// verifySyncCoordination enforces that every targets/sync call holds either a valid
+// target lease (normal sync) or a valid auto-create claim (new auto-created room commit).
+// Locks follow global order: projects -> sync_workers -> sync_auto_create_state -> sync_leases.
+func (q *request) verifySyncCoordination(p Project, in targetSyncInput, now int64) (workerDisplay string, claim verifiedAutoCreateClaim) {
+	workerID := validateSyncWorkerID(in.WorkerID)
+	var wName string
+	if found(q.row("SELECT name FROM sync_workers WHERE owner=$1 AND worker_id=$2 FOR UPDATE", q.user.ID, workerID).Scan(&wName)) && wName != "" {
+		workerDisplay = wName
+	} else {
+		workerDisplay = workerID
+	}
+
+	hasLease := in.LeaseToken != "" || in.LeaseEpoch != nil
+	hasClaim := in.AutoCreateClaimToken != ""
+	require(hasLease != hasClaim, "同步请求必须且仅能提供一种协调凭证：目标租约（LeaseEpoch+LeaseToken）或建群票据（AutoCreateClaimToken）")
+
+	if hasClaim {
+		require(in.CreateIfMissing && in.TargetID == "", "提交自动建群结果必须开启 CreateIfMissing 且留空 TargetID")
+		acGroup := ""
+		if in.AutoCreateGroupName != nil {
+			acGroup = sanitizeSyncText(*in.AutoCreateGroupName, 40, "分组名称不能超过 40 字")
+		} else if in.Group != nil {
+			acGroup = sanitizeSyncText(*in.Group, 40, "分组名称不能超过 40 字")
+		}
+		var curNext, curCount, inFlightIdx int
+		var lastRoomID, lastCreatedBy, lastClaimTok, inFlightWorker, inFlightTok string
+		if !found(q.row(`SELECT next_index,created_count,last_created_room_id,last_created_by,last_claim_token,
+			in_flight_worker,in_flight_token,in_flight_index
+			FROM sync_auto_create_state WHERE owner=$1 AND slug=$2 AND group_name=$3 FOR UPDATE`,
+			q.user.ID, p.Slug, acGroup).Scan(&curNext, &curCount, &lastRoomID, &lastCreatedBy, &lastClaimTok,
+			&inFlightWorker, &inFlightTok, &inFlightIdx)) {
+			failCode(409, "claim_invalid", "自动建群票据不存在或已失效")
+		}
+		if lastRoomID == in.ExternalKey && lastCreatedBy == workerID && lastClaimTok != "" && lastClaimTok == in.AutoCreateClaimToken {
+			return workerDisplay, verifiedAutoCreateClaim{
+				active:        true,
+				groupName:     acGroup,
+				alreadyCommit: true,
+				curNext:       curNext,
+				curCount:      curCount,
+			}
+		}
+		if inFlightWorker != workerID || inFlightTok != in.AutoCreateClaimToken {
+			failCode(409, "claim_invalid", "自动建群票据已失效或已被其他节点占用")
+		}
+		return workerDisplay, verifiedAutoCreateClaim{
+			active:      true,
+			groupName:   acGroup,
+			curNext:     curNext,
+			curCount:    curCount,
+			inFlightIdx: inFlightIdx,
 		}
 	}
-	hasLeaseFields := in.LeaseToken != "" || in.LeaseEpoch != nil
-	if !hasLeaseFields {
-		return workerDisplay
-	}
-	require(in.WorkerID != "" && in.LeaseToken != "" && in.LeaseEpoch != nil && *in.LeaseEpoch > 0, "租约校验参数不完整")
-	scopeKey := canonicalTargetScopeKey(p, in.TargetID, in.ExternalKey)
-	require(scopeKey != "", "无法定位目标租约键")
 
+	require(in.LeaseToken != "" && in.LeaseEpoch != nil && *in.LeaseEpoch > 0, "租约校验参数不完整")
 	var holderID, leaseTok string
 	var epoch, expiresAt int64
 	ok := found(q.row(`SELECT holder_id,epoch,lease_token,expires_at FROM sync_leases
 		WHERE owner=$1 AND slug=$2 AND scope_kind='target' AND scope_key=$3 FOR UPDATE`,
-		q.user.ID, p.Slug, scopeKey).Scan(&holderID, &epoch, &leaseTok, &expiresAt))
-	if !ok || holderID != in.WorkerID || leaseTok != in.LeaseToken || epoch != *in.LeaseEpoch || expiresAt <= now {
+		q.user.ID, p.Slug, in.ExternalKey).Scan(&holderID, &epoch, &leaseTok, &expiresAt))
+	if !ok || holderID != workerID || leaseTok != in.LeaseToken || epoch != *in.LeaseEpoch || expiresAt <= now {
 		failCode(409, "lease_lost", "同步租约已失效，该目标已由其他节点接管")
 	}
 	newExp := now + syncDefaultLeaseTTL
@@ -1594,64 +1690,54 @@ func (q *request) verifySyncTargetLease(p Project, in targetSyncInput, now int64
 	}
 	q.exec(`UPDATE sync_leases SET renewed_at=$4, expires_at=$5
 		WHERE owner=$1 AND slug=$2 AND scope_kind='target' AND scope_key=$3`,
-		q.user.ID, p.Slug, scopeKey, now, newExp)
+		q.user.ID, p.Slug, in.ExternalKey, now, newExp)
 	q.exec(`UPDATE sync_workers SET last_seen_at=$3, status='online', offline_notified_at=0
-		WHERE owner=$1 AND worker_id=$2`, q.user.ID, in.WorkerID, now)
-	return workerDisplay
+		WHERE owner=$1 AND worker_id=$2`, q.user.ID, workerID, now)
+	return workerDisplay, verifiedAutoCreateClaim{}
 }
 
-// commitAutoCreateInSync atomically commits an auto-create claim inside syncTarget's transaction.
-func (q *request) commitAutoCreateInSync(p Project, in targetSyncInput, targetID string, now int64) (committed bool, nextIndex int, createdCount int) {
-	claimToken := strings.TrimSpace(in.AutoCreateClaimToken)
-	if claimToken == "" {
-		return false, 0, 0
+// finalizeAutoCreateClaim commits verified auto-create state and grants initial lease on the new room.
+func (q *request) finalizeAutoCreateClaim(p Project, in targetSyncInput, targetID string, claim verifiedAutoCreateClaim, now int64) (nextIndex, createdCount int, leaseEpoch int64, leaseToken string, leaseExp int64) {
+	if !claim.active {
+		return 0, 0, 0, "", 0
 	}
-	workerID := validateSyncWorkerID(in.WorkerID)
-	require(in.ExternalKey != "", "提交自动建群结果必须提供外部群标识 ExternalKey")
-	acGroup := ""
-	if in.AutoCreateGroupName != nil {
-		acGroup = sanitizeSyncText(*in.AutoCreateGroupName, 40, "分组名称不能超过 40 字")
-	} else if in.Group != nil {
-		acGroup = sanitizeSyncText(*in.Group, 40, "分组名称不能超过 40 字")
+	if claim.alreadyCommit {
+		found(q.row(`SELECT epoch,lease_token,expires_at FROM sync_leases
+			WHERE owner=$1 AND slug=$2 AND scope_kind='target' AND scope_key=$3 AND holder_id=$4 AND expires_at>$5`,
+			q.user.ID, p.Slug, in.ExternalKey, in.WorkerID, now).Scan(&leaseEpoch, &leaseToken, &leaseExp))
+		return claim.curNext, claim.curCount, leaseEpoch, leaseToken, leaseExp
 	}
 
-	var curNext, curCount, inFlightIdx int
-	var lastRoomID, inFlightWorker, inFlightTok string
-	if !found(q.row(`SELECT next_index,created_count,last_created_room_id,in_flight_worker,in_flight_token,in_flight_index
-		FROM sync_auto_create_state WHERE owner=$1 AND slug=$2 AND group_name=$3 FOR UPDATE`,
-		q.user.ID, p.Slug, acGroup).Scan(&curNext, &curCount, &lastRoomID, &inFlightWorker, &inFlightTok, &inFlightIdx)) {
-		failCode(409, "claim_invalid", "自动建群票据不存在或已失效")
-	}
-	// Idempotent retry when the same room was already committed.
-	if lastRoomID == in.ExternalKey {
-		return true, curNext, curCount
-	}
-	if inFlightWorker != workerID || inFlightTok != claimToken {
-		failCode(409, "claim_invalid", "自动建群票据已失效或已被其他节点占用")
-	}
-
-	nextIdx := curNext
-	if inFlightIdx+1 > nextIdx {
-		nextIdx = inFlightIdx + 1
+	nextIdx := claim.curNext
+	if claim.inFlightIdx+1 > nextIdx {
+		nextIdx = claim.inFlightIdx + 1
 	}
 	if nextIdx < 2 {
 		nextIdx = 2
 	}
-	newCount := curCount + 1
+	newCount := claim.curCount + 1
 	q.exec(`UPDATE sync_auto_create_state
 		SET next_index=$4, created_count=$5, last_attempt_at=$6, last_created_at=$6,
-			last_created_room_id=$7, last_created_target_id=$8, last_created_by=$9,
+			last_created_room_id=$7, last_created_target_id=$8, last_created_by=$9, last_claim_token=$10,
 			in_flight_worker='', in_flight_token='', in_flight_index=0, in_flight_expires_at=0
 		WHERE owner=$1 AND slug=$2 AND group_name=$3`,
-		q.user.ID, p.Slug, acGroup, nextIdx, newCount, now, in.ExternalKey, targetID, workerID)
+		q.user.ID, p.Slug, claim.groupName, nextIdx, newCount, now, in.ExternalKey, targetID, in.WorkerID, in.AutoCreateClaimToken)
+	q.exec(`UPDATE sync_workers SET last_seen_at=$3, status='online', offline_notified_at=0
+		WHERE owner=$1 AND worker_id=$2`, q.user.ID, in.WorkerID, now)
 
-	// Proactively grant initial target lease on the newly created room to the creating worker.
-	q.exec(`INSERT INTO sync_leases(owner,slug,scope_kind,scope_key,holder_id,epoch,lease_token,acquired_at,renewed_at,expires_at)
+	initTok := token(16)
+	initExp := now + syncDefaultLeaseTTL
+	found(q.row(`INSERT INTO sync_leases(owner,slug,scope_kind,scope_key,holder_id,epoch,lease_token,acquired_at,renewed_at,expires_at)
 		VALUES($1,$2,'target',$3,$4,1,$5,$6,$6,$7)
-		ON CONFLICT (owner,slug,scope_kind,scope_key) DO NOTHING`,
-		q.user.ID, p.Slug, in.ExternalKey, workerID, token(16), now, now+syncDefaultLeaseTTL)
-
-	return true, nextIdx, newCount
+		ON CONFLICT (owner,slug,scope_kind,scope_key) DO UPDATE SET
+			holder_id=EXCLUDED.holder_id,
+			epoch=sync_leases.epoch+1,
+			lease_token=EXCLUDED.lease_token,
+			acquired_at=$6,
+			renewed_at=$6,
+			expires_at=$7
+		WHERE sync_leases.expires_at <= $6 OR sync_leases.holder_id = EXCLUDED.holder_id
+		RETURNING epoch,lease_token,expires_at`,
+		q.user.ID, p.Slug, in.ExternalKey, in.WorkerID, initTok, now, initExp).Scan(&leaseEpoch, &leaseToken, &leaseExp))
+	return nextIdx, newCount, leaseEpoch, leaseToken, leaseExp
 }
-
-var _ = sql.ErrNoRows
