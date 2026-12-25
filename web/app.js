@@ -102,7 +102,7 @@ function dashboard(c) {
   const shortcuts = modules.slice(0, 4)
   const quotaHint =
     !user.Admin && (user.LinkQuota > 0 || user.MaxVisits > 0 || user.Quota > 0)
-      ? ` · 配额：${user.LinkQuota ? `总链接 ${projects.length}/${user.LinkQuota}` : '总链接不限'}${user.MaxVisits ? ` · 单链上限 ${user.MaxVisits} 次` : ''}${user.Quota ? ` · 群活码上限 ${user.Quota} 个` : ''}`
+      ? ` · 配额：${user.LinkQuota ? `总项目 ${projects.length}/${user.LinkQuota}` : '总项目不限'}${user.MaxVisits ? ` · 单项目上限 ${user.MaxVisits} 次` : ''}${user.Quota ? ` · 群活码上限 ${user.Quota} 个` : ''}`
       : ''
   let period = '7'
   let metric = 'Hits'
@@ -118,6 +118,10 @@ function dashboard(c) {
     const d = modal(
       '新建项目',
       `<div class="grid choices">${modules.map((k, i) => `<button type="button" data-create="${k}">${badge(k, i)}<span>${names[k]}<small>${descriptions[k]}</small></span></button>`).join('')}</div>`,
+      null,
+      '',
+      'dialog',
+      { size: 'medium', subtitle: '选择要创建的项目类型' },
     )
     $$('[data-create]', d).forEach((el) => (el.onclick = () => edit(c, el.dataset.create)))
   }
