@@ -89,7 +89,7 @@ function qrStylePickerHTML(current) {
       (s) =>
         `<label class="qr-style-card${s.id === active ? ' selected' : ''}"><input type="radio" name="QRStyle" value="${s.id}" ${s.id === active ? 'checked' : ''}><span class="qr-style-check" aria-hidden="true">${icon('check', 12)}</span><img src="/api/qr-preview/${s.id}" alt="${esc(s.name)}" loading="lazy"><b>${esc(s.name)}</b><small>${esc(s.desc)}</small></label>`,
     )
-    .join('')}</div><small class="field-hint">作用于同步插件生成的群二维码与链接自动生码，同时匹配落地页扫码外框配色；切换保存后将立即重绘已有同步码，不影响手动上传的图片。</small></div>`
+    .join('')}</div><small class="field-hint">作用于同步插件生成的群二维码，同时匹配落地页扫码外框配色；切换保存后将立即重绘已有同步码，不影响手动上传的图片。</small></div>`
 }
 function imageField(name, label, v, placeholder = '粘贴图片链接或从素材库选择', dataAttr = '') {
   const safeSrc = v ? esc(v) : ''
@@ -114,8 +114,7 @@ const hasSyncTelemetry = (t) =>
 function detectSourceMode(k, t) {
   if (k === 'group') {
     if (t?.AutoManaged || hasSyncTelemetry(t)) return 'sync'
-    if (!t?.Image && t?.URL) return 'url'
-    if (t?.Image) return 'image'
+    if (t?.Image || t?.URL) return 'image'
     return 'sync'
   }
   if (k === 'service') {
@@ -242,7 +241,6 @@ function targetHTML(k, t) {
         ? [
             { value: 'sync', label: '插件自动同步', icon: 'refresh' },
             { value: 'image', label: '上传 / 选图', icon: 'assets' },
-            { value: 'url', label: '链接自动生码', icon: 'short' },
           ]
         : [
             { value: 'image', label: '上传 / 选图', icon: 'assets' },
@@ -287,10 +285,14 @@ function targetHTML(k, t) {
           </div>
         </div>
       </div>
-      <div class="src-pane" data-src-pane="url"${srcMode === 'url' ? '' : ' hidden'}>
-        <label>目标链接（自动生成二维码）<input type="text" data-src-field="url-url" value="${esc(srcMode === 'url' ? t.URL : '')}" placeholder="https://example.com"></label>
-        <small class="field-hint">${k === 'group' ? '访客访问时将按所选二维码样式自动生成二维码，并附带直达按钮。' : '访客访问时自动生成二维码，并附带跳转按钮。'}</small>
-      </div>
+      ${
+        k === 'service'
+          ? `<div class="src-pane" data-src-pane="url"${srcMode === 'url' ? '' : ' hidden'}>
+              <label>目标链接（自动生成二维码）<input type="text" data-src-field="url-url" value="${esc(srcMode === 'url' ? t.URL : '')}" placeholder="https://example.com"></label>
+              <small class="field-hint">访客访问时自动生成二维码，并附带跳转按钮。</small>
+            </div>`
+          : ''
+      }
     </div>`
   } else {
     sourceSection = `<label>目标网址<input type="url" data-src-field="direct-url" value="${esc(t.URL)}" placeholder="https://example.com" required></label>`
@@ -298,9 +300,8 @@ function targetHTML(k, t) {
 
   const limitsSection =
     k === 'group'
-      ? `<div class="grid target-limits-grid">
-          ${unitField('MemberLimit', '群人数上限', t.MemberLimit || 0, '人', { presets: [0, 150, 180, 200] })}
-          ${unitField('TargetLimit', '访问次数上限', t.Limit || 0, '次')}
+      ? `<div class="target-limit-box" data-src-pane="image"${srcMode === 'image' ? '' : ' hidden'}>
+          ${unitField('TargetLimit', '访问次数上限', srcMode === 'image' ? t.Limit || 0 : 0, '次')}
         </div>`
       : `<div class="target-limit-toggle">
           <div class="target-limit-box"${hasLimit ? '' : ' hidden'}>
@@ -499,7 +500,7 @@ export function edit(c, k, p = {}) {
     <div class="targets-bar">
       <div class="targets-bar-info">
         <span class="pill info" id="targets-mode-pill">顺序分配</span>
-        ${k === 'group' ? '<small>默认插件自动同步；群人数上限按同步人数切群（微信扫码上限 200 人）。</small>' : '<small>按列表顺序与分流模式向访客分配目标。</small>'}
+        ${k === 'group' ? '<small>默认插件自动同步；上传/选图目标可设置访问次数上限。</small>' : '<small>按列表顺序与分流模式向访客分配目标。</small>'}
       </div>
       <button type="button" class="primary" id="add">${icon('plus', 15)}添加目标</button>
     </div>
@@ -712,14 +713,16 @@ export function edit(c, k, p = {}) {
           t.Device = $('select[name="Device"]', f)?.value || ''
           t.Disabled = !$('input[name="Enabled"]', f)?.checked
           t.Limit = Number($('input[name="TargetLimit"]', f)?.value || 0)
-          t.MemberLimit = k === 'group' ? Number($('input[name="MemberLimit"]', f)?.value || 0) : 0
+          t.MemberLimit = 0
           if (scan) {
             const sm = f.dataset.srcMode || (k === 'group' ? 'sync' : 'image')
             if (k === 'group' && sm === 'sync') {
               t.AutoManaged = true
+              t.Limit = 0
+              t.MemberLimit = orig?.MemberLimit || 0
               t.Image = ($('[data-src-field="sync-image"]', f)?.value || '').trim()
               t.URL = ($('[data-src-field="sync-url"]', f)?.value || '').trim()
-            } else if (sm === 'image') {
+            } else if (sm === 'image' || k === 'group') {
               t.AutoManaged = false
               t.Image = ($('[data-src-field="image-image"]', f)?.value || '').trim()
               const extraBox = $('.extra-url-box', f)
@@ -844,13 +847,15 @@ export function edit(c, k, p = {}) {
     if (!f) return
     f.dataset.srcMode = mode
     for (const pane of $$('[data-src-pane]', f)) {
-      pane.hidden = pane.dataset.srcPane !== mode
+      setHiddenDisabled(pane, pane.dataset.srcPane !== mode)
     }
     updateBadges()
   }
 
   const add = (t) => {
     $('#targets', d).insertAdjacentHTML('beforeend', targetHTML(k, t))
+    const card = $('#targets', d).lastElementChild
+    if (scan && card) syncCardSource(card, card.dataset.srcMode)
     renumber()
     syncTargetConditionals()
   }
