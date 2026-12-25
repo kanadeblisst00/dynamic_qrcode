@@ -13,6 +13,7 @@ import {
   formatRegion,
   platformLabel,
   deviceLabel,
+  actionLabel,
   csvCell,
   themeButtonHTML,
   bindThemeToggles,
@@ -266,6 +267,23 @@ export async function analyticsPage(c) {
 
   const activeFilterCount = () => Object.values(state.filters).filter((v) => String(v || '').trim() !== '').length
 
+  const activeFilterChips = () => {
+    const labels = {
+      ip: ['IP', (v) => v],
+      slug: ['短码', (v) => v],
+      province: ['地区', (v) => v],
+      device: ['设备', deviceLabel],
+      app: ['平台', platformLabel],
+    }
+    const items = Object.entries(state.filters)
+      .filter(([, v]) => String(v || '').trim() !== '')
+      .map(
+        ([k, v]) =>
+          `<button type="button" class="filter-chip" data-clear-filter="${esc(k)}" title="移除筛选">${labels[k][0]}: <b>${esc(labels[k][1](v))}</b> ${icon('close', 12)}</button>`,
+      )
+    return items.length ? `<div class="active-filters">${items.join('')}<button type="button" class="link" id="reset-filters-inline">清空全部</button></div>` : ''
+  }
+
   function renderVisitsPanel(visits) {
     const fCount = activeFilterCount()
     return `<div class="spread toolbar"><h2>IP 地址访问记录 <small>共 ${visits.Total} 条${fCount ? ` · 已启用 ${fCount} 项筛选` : ''}</small></h2></div>
@@ -286,8 +304,9 @@ export async function analyticsPage(c) {
             .join('')}
         </select>
         <button type="submit" class="primary">筛选</button>
-        <button type="button" id="reset-filters" ${fCount ? '' : 'disabled'}>重置</button>
+        ${fCount ? '<button type="button" id="reset-filters">重置</button>' : ''}
       </form>
+      ${activeFilterChips()}
       <div class="table-wrap">${
         visits.Items.length
           ? `<table class="data-table"><thead><tr><th>时间</th><th>IP 地址</th><th>归属省市</th><th>设备</th><th>访问平台</th><th>项目</th><th>渠道 / 互动</th></tr></thead><tbody>
@@ -299,7 +318,7 @@ export async function analyticsPage(c) {
               <td>${esc(deviceLabel(v.Device))}</td>
               <td>${esc(platformLabel(v.App))}</td>
               <td><b>${esc(v.Title || v.Slug)}</b><small>${names[v.Kind] || v.Kind}${v.OwnerName && state.scope === 'all' ? ' · ' + esc(v.OwnerName) : ''}</small></td>
-              <td>${esc(v.Campaign || '直接访问')}${v.Action ? ` · <span class="pill ok">${esc(v.Action)}</span>` : ''}</td>
+              <td>${esc(v.Campaign || '直接访问')}${v.Action ? ` · <span class="pill ok">${esc(actionLabel(v.Action))}</span>` : ''}</td>
             </tr>`,
             ).join('')}
           </tbody></table>`
@@ -326,10 +345,19 @@ export async function analyticsPage(c) {
       state.page = 1
       drawVisits()
     }
-    $('#reset-filters', panel).onclick = () => {
+    const resetAll = () => {
       state.filters = { slug: '', ip: '', device: '', app: '', province: '' }
       state.page = 1
       drawVisits()
+    }
+    $('#reset-filters', panel)?.addEventListener('click', resetAll)
+    $('#reset-filters-inline', panel)?.addEventListener('click', resetAll)
+    for (const chip of $$('[data-clear-filter]', panel)) {
+      chip.onclick = () => {
+        state.filters[chip.dataset.clearFilter] = ''
+        state.page = 1
+        drawVisits()
+      }
     }
     $('#prev-page', panel).onclick = () => {
       if (state.page > 1) {
@@ -372,7 +400,8 @@ export async function analyticsPage(c) {
         state.filters[key] = val
         state.page = 1
         drawVisits()
-        $('#visits-panel', c.main)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        const vp = $('#visits-panel', c.main)
+        if (vp) window.scrollTo({ top: Math.max(0, vp.getBoundingClientRect().top + window.scrollY - 76), behavior: 'smooth' })
       }
     }
     for (const wrap of $$('.donut-wrap', c.main)) {
@@ -577,7 +606,7 @@ export async function analyticsPage(c) {
             v.Slug,
             v.Title,
             v.Campaign || '直接访问',
-            v.Action || '',
+            actionLabel(v.Action),
           ]
             .map(csvCell)
             .join(','),
@@ -718,7 +747,7 @@ export async function bigScreenPage(c) {
       <div class="bs-row2">
         <section class="bs-card"><h2>访客设备统计</h2>${renderDonutSVG(stats.Devices, deviceLabel)}</section>
         <section class="bs-card"><h2>访问平台统计</h2>${renderBarsHTML(stats.Platforms, (x) => platformLabel(x.Name), 8)}</section>
-        <section class="bs-card"><h2>热门推广项目 Top 8</h2>${
+        <section class="bs-card"><h2>热门推广项目 Top 8（累计）</h2>${
           (stats.TopProjects || []).length
             ? `<div class="bs-top">${stats.TopProjects.slice(0, 8)
                 .map(
