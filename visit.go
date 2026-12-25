@@ -111,7 +111,7 @@ func chooseFrom(targets []Target, mode, device string, cursor int, previous stri
 	options := []Target{}
 	specific := []Target{}
 	for _, t := range targets {
-		if t.Disabled {
+		if t.Disabled || t.pendingSync() {
 			continue
 		}
 		if mode == "device" && t.Device != "" && t.Device != device {

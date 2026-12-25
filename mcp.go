@@ -595,6 +595,7 @@ type mcpTargetInput struct {
 	Disabled    bool   `json:"disabled"`
 	Limit       int    `json:"limit"`
 	MemberLimit int    `json:"member_limit"`
+	AutoManaged bool   `json:"auto_managed"`
 }
 
 func toGoTargets(in []mcpTargetInput) []Target {
@@ -613,6 +614,7 @@ func toGoTargets(in []mcpTargetInput) []Target {
 			Disabled:    t.Disabled,
 			Limit:       t.Limit,
 			MemberLimit: t.MemberLimit,
+			AutoManaged: t.AutoManaged,
 		}
 	}
 	return out
@@ -691,17 +693,18 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 func targetArraySchema() map[string]any {
 	return map[string]any{
 		"type":        "array",
-		"description": "目标列表（群活码、客服码可提供 image 或 url，渠道码、短网址必须提供 url）",
+		"description": "目标列表（群活码可提供 image/url 或开启 auto_managed 占位待同步，客服码可提供 image 或 url，渠道码、短网址必须提供 url）",
 		"items": objSchema(map[string]any{
-			"id":       map[string]any{"type": "string", "description": "已有目标 ID（更新项目时保留）"},
-			"label":    map[string]any{"type": "string", "description": "目标名称或客服微信号"},
-			"group":    map[string]any{"type": "string", "description": "分组标签名称（开启 tabs 时必填，例如：微信、支付宝）"},
-			"url":      map[string]any{"type": "string", "description": "目标网址（http/https）"},
-			"image":    map[string]any{"type": "string", "description": "二维码图片地址或 /media/... 素材路径"},
-			"device":   map[string]any{"type": "string", "enum": []string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}, "description": "设备分流规则"},
+			"id":           map[string]any{"type": "string", "description": "已有目标 ID（更新项目时保留）"},
+			"label":        map[string]any{"type": "string", "description": "目标名称或客服微信号"},
+			"group":        map[string]any{"type": "string", "description": "分组标签名称（开启 tabs 时必填，例如：微信、支付宝）"},
+			"url":          map[string]any{"type": "string", "description": "目标网址（http/https）"},
+			"image":        map[string]any{"type": "string", "description": "二维码图片地址或 /media/... 素材路径"},
+			"device":       map[string]any{"type": "string", "enum": []string{"", "iOS", "Android", "Windows", "Mac", "Linux", "Other"}, "description": "设备分流规则"},
 			"disabled":     map[string]any{"type": "boolean", "description": "是否停用此目标"},
 			"limit":        map[string]any{"type": "integer", "minimum": 0, "description": "展示次数阈值（0 表示不限）"},
 			"member_limit": map[string]any{"type": "integer", "minimum": 0, "description": "群人数上限（仅群活码有效，0 表示不按人数切群）"},
+			"auto_managed": map[string]any{"type": "boolean", "description": "是否由同步插件自动上传二维码（仅群活码有效；为 true 时可留空 image 和 url，上传前不参与公开分流）"},
 		}),
 	}
 }

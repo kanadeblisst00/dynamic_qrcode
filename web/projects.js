@@ -83,10 +83,18 @@ function syncAssetPreview(input) {
     img.removeAttribute('src')
   }
 }
+const isPendingSyncTarget = (t) => !!(t?.AutoManaged && !t?.Image && !t?.URL)
+const hasSyncTelemetry = (t) =>
+  !!(t?.ExternalKey || t?.SyncedBy || t?.MemberUpdatedAt || t?.QRUpdatedAt)
+
 function targetSyncMeta(k, t) {
   if (k !== 'group' || (!t.MemberUpdatedAt && !t.QRUpdatedAt && !t.AutoManaged)) return ''
   const parts = []
-  if (t.AutoManaged) parts.push('<span class="pill info">自动同步</span>')
+  if (isPendingSyncTarget(t)) {
+    parts.push('<span class="pill pending">待同步</span>')
+  } else if (t.AutoManaged) {
+    parts.push('<span class="pill info">自动同步</span>')
+  }
   if (t.MemberUpdatedAt) {
     const full = t.MemberLimit > 0 && t.MemberCount >= t.MemberLimit
     parts.push(
@@ -172,11 +180,14 @@ async function openSyncNodesModal(c, onChanged) {
 }
 function targetHTML(k, t) {
   const scan = ['group', 'service'].includes(k)
+  const synced = k === 'group' && hasSyncTelemetry(t)
+  const autoChecked = k === 'group' && (t.AutoManaged || synced)
   return `<fieldset data-id="${esc(t.ID)}"><div class="spread"><b>目标 <span class="number"></span></b><div class="actions">
  <button type="button" class="link up">上移</button><button type="button" class="link down">下移</button>
  <button type="button" class="link danger remove">移除</button></div></div>
  ${field('Label', k === 'service' ? '客服微信号' : '目标名称', t.Label)}
  ${scan ? `<div class="target-group-row">${field('Group', '分组标签（如：微信、支付宝）', t.Group, 'text', 'maxlength="40" list="tab-group-presets" placeholder="例如：微信、支付宝"')}</div>` : ''}
+ ${k === 'group' ? `${toggle('AutoManaged', synced ? '由插件自动同步二维码（已接入自动同步）' : '由插件自动同步二维码（暂不上传，上传前不参与分流）', autoChecked, synced ? 'disabled' : '')}<small class="sync-pending-hint" hidden>保存为待同步占位目标后，可在 rswxrobot 群活码插件中绑定此目标自动上传二维码；上传前不会向访客展示。</small>` : ''}
  ${scan ? image('Image', '二维码图片', t.Image) : ''}
  ${field('URL', scan ? '或填写链接，自动生成二维码' : '目标网址', t.URL, 'text', 'placeholder="https://"')}
  <div class="grid">${number('TargetLimit', '访问阈值 · 0 不限', t.Limit)}${k === 'group' ? number('MemberLimit', '群人数上限 · 0 不限（扫码上限200）', t.MemberLimit || 0) : ''}${select('Device', '设备分流规则', devices, t.Device)}</div>
@@ -292,18 +303,46 @@ export function edit(c, k, p = {}) {
     }
   }
   if (tabsToggle) tabsToggle.onchange = syncTabs
+  const syncTargetAutoMode = (f) => {
+    if (k !== 'group' || !f) return
+    const auto = !!$('input[name="AutoManaged"]', f)?.checked
+    const imgInput = $('input[name="Image"]', f)
+    const urlInput = $('input[name="URL"]', f)
+    const hint = $('.sync-pending-hint', f)
+    const pending = auto && !imgInput?.value.trim() && !urlInput?.value.trim()
+    if (hint) hint.hidden = !pending
+    if (imgInput) {
+      imgInput.placeholder = auto
+        ? '留空等待插件自动上传，也可粘贴图片链接或选图'
+        : '粘贴图片链接或选择素材'
+    }
+    if (urlInput) {
+      urlInput.placeholder = auto ? '留空等待插件自动上传，或填写 https://' : 'https://'
+    }
+  }
   const add = (t) => {
     $('#targets', d).insertAdjacentHTML('beforeend', targetHTML(k, t))
     renumber()
     syncTabs()
+    syncTargetAutoMode($('#targets fieldset:last-child', d))
   }
   for (const t of p.Targets || [{}]) add(t)
   $('#add', d).onclick = () => {
-    add({})
+    const defaultAuto =
+      k === 'group' && $$('fieldset input[name="AutoManaged"]', d).some((el) => el.checked)
+    add(defaultAuto ? { AutoManaged: true } : {})
     $('fieldset:last-child', d).scrollIntoView({ block: 'center' })
   }
   $('.dialog-body', d).oninput = (e) => {
     if (e.target.matches('.asset-input input')) syncAssetPreview(e.target)
+    if (e.target.matches('input[name="Image"], input[name="URL"]')) {
+      syncTargetAutoMode(e.target.closest('fieldset'))
+    }
+  }
+  $('.dialog-body', d).onchange = (e) => {
+    if (e.target.matches('input[name="AutoManaged"]')) {
+      syncTargetAutoMode(e.target.closest('fieldset'))
+    }
   }
   $('.dialog-body', d).onclick = async (e) => {
     const el = e.target.closest('button')
@@ -323,6 +362,7 @@ export function edit(c, k, p = {}) {
       const inp = $('input', el.parentNode)
       await pickAsset(c, inp)
       syncAssetPreview(inp)
+      syncTargetAutoMode(f)
     }
   }
 }
@@ -388,7 +428,13 @@ async function detail(c, p) {
  ${(x.Targets || [])
    .map((t, i) => {
      const leaseHolder = leaseByKey.get(t.ExternalKey) || t.SyncedBy
-     return `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${t.AutoManaged ? '<span class="pill info">自动同步</span> ' : ''}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}${x.Kind === 'group' && (t.MemberUpdatedAt || t.MemberLimit) ? ` · 群人数 ${t.MemberCount}${t.MemberLimit ? '/' + t.MemberLimit : ''}` : ''}${leaseHolder ? ` · 节点 ${esc(leaseHolder)}` : ''}</small><button type="button" data-reset="${t.ID}">清零</button></div>`
+     const pending = x.Kind === 'group' && isPendingSyncTarget(t)
+     const syncPill = pending
+       ? '<span class="pill pending">待同步</span> '
+       : t.AutoManaged
+         ? '<span class="pill info">自动同步</span> '
+         : ''
+     return `<div class="line"><b>${t.Group ? `<span class="pill info">${esc(t.Group)}</span> ` : ''}${syncPill}${esc(t.Label || '目标 ' + (i + 1))}</b><small>${t.Disabled ? '已关闭' : pending ? '等待上传二维码' : t.Hits + ' / ' + (t.Limit || '不限')} · 互动 ${t.Actions}${x.Kind === 'group' && (t.MemberUpdatedAt || t.MemberLimit) ? ` · 群人数 ${t.MemberCount}${t.MemberLimit ? '/' + t.MemberLimit : ''}` : ''}${leaseHolder ? ` · 节点 ${esc(leaseHolder)}` : ''}</small><button type="button" data-reset="${t.ID}">清零</button></div>`
    })
    .join('')}
  ${syncSection}
@@ -416,9 +462,11 @@ export function projectRows(c, list, selectable = false, syncProjects = null) {
         const modeText = modeShort[p.Mode] || '顺序'
         const limitPct = p.Limit > 0 ? Math.min(100, Math.round((p.Hits * 100) / p.Limit)) : 0
         const hasAutoSync = p.Kind === 'group' && (p.Targets || []).some((t) => t.AutoManaged)
+        const pendingSyncCount =
+          p.Kind === 'group' ? (p.Targets || []).filter(isPendingSyncTarget).length : 0
         const syncPills = p.Kind === 'group' ? syncBadgeHTML(syncProjects?.[p.Slug]) : ''
         return `<div class="project ${selectable ? 'selectable' : ''}" data-row="${i}">${selectable ? `<input type="checkbox" data-batch-item value="${esc(p.Slug)}" aria-label="选择项目">` : ''}${badge(p.Kind, Object.keys(descriptions).indexOf(p.Kind))}
- <div class="title"><b>${esc(p.Title)}</b><a target="_blank" rel="noopener" href="${esc(p.URL)}">${names[p.Kind]} · /s/${esc(p.Slug)}</a><div class="meta-row"><span>${targetCount} 个目标</span><span>${modeText}</span>${hasAutoSync ? '<span>自动同步</span>' : ''}${syncPills}${p.Tabs ? '<span>分组标签</span>' : ''}${p.Sticky ? '<span>7天去重</span>' : ''}${p.Limit > 0 ? `<span>上限 ${p.Hits}/${p.Limit}</span>` : ''}</div>${p.Limit > 0 ? `<div class="usage-bar" title="访问配额已用 ${limitPct}%"><span style="width:${limitPct}%"></span></div>` : ''}</div>
+ <div class="title"><b>${esc(p.Title)}</b><a target="_blank" rel="noopener" href="${esc(p.URL)}">${names[p.Kind]} · /s/${esc(p.Slug)}</a><div class="meta-row"><span>${targetCount} 个目标</span><span>${modeText}</span>${hasAutoSync ? '<span>自动同步</span>' : ''}${pendingSyncCount > 0 ? `<span class="pill pending">${pendingSyncCount} 个待同步</span>` : ''}${syncPills}${p.Tabs ? '<span>分组标签</span>' : ''}${p.Sticky ? '<span>7天去重</span>' : ''}${p.Limit > 0 ? `<span>上限 ${p.Hits}/${p.Limit}</span>` : ''}</div>${p.Limit > 0 ? `<div class="usage-bar" title="访问配额已用 ${limitPct}%"><span style="width:${limitPct}%"></span></div>` : ''}</div>
  <span class="status ${p.Disabled || expired ? 'off' : ''}">${p.Disabled ? '已停用' : expired ? '已过期' : '运行中'}</span>
  <div class="count" data-act="detail" role="button" tabindex="0" title="点击查看访问详情"><b>${p.Hits.toLocaleString()}</b><small>今日 ${p.Today}</small></div>
  <div class="actions"><button type="button" class="icon" data-act="copy" title="复制推广链接" aria-label="复制推广链接">${icon('copy', 15)}</button><button data-act="share">分享</button><button data-act="edit">编辑</button><button data-act="more" aria-label="更多操作">${icon('more')}</button></div></div>`

@@ -37,6 +37,14 @@ type Target struct {
 	ExternalKey                          string `json:",omitempty"`
 	AutoManaged                          bool   `json:",omitempty"`
 }
+
+func (t Target) pendingSync() bool {
+	return t.AutoManaged && t.Image == "" && t.URL == ""
+}
+
+func (t Target) hasSyncTelemetry() bool {
+	return t.ExternalKey != "" || t.SyncedBy != "" || t.MemberUpdatedAt > 0 || t.QRUpdatedAt > 0
+}
 type Project struct {
 	Pool                                                                   []string
 	Slug, Kind, Title, Note, Mode, Audience, Fallback, Merge, Hours, Cover string
@@ -219,7 +227,7 @@ func (q *request) validate(p *Project, old Project) {
 				if t.ExternalKey == "" {
 					t.ExternalKey = prev.ExternalKey
 				}
-				if !t.AutoManaged {
+				if !t.AutoManaged && prev.hasSyncTelemetry() {
 					t.AutoManaged = prev.AutoManaged
 				}
 				if t.Image == prev.Image {
@@ -255,7 +263,13 @@ func (q *request) validate(p *Project, old Project) {
 		require(slices.Contains(validDevices, t.Device), "设备类型无效")
 		require(t.URL == "" || httpURL(t.URL), "请填写有效的目标链接")
 		switch p.Kind {
-		case "group", "service":
+		case "group":
+			require(t.Image != "" || t.URL != "" || t.AutoManaged, "请提供二维码图片或链接，或勾选由插件自动同步")
+			if t.Image == "" && t.URL != "" {
+				_, err := qrcode.New(t.URL, qrcode.Medium)
+				require(err == nil, "链接过长，无法生成二维码")
+			}
+		case "service":
 			require(t.Image != "" || t.URL != "", "请提供二维码图片或链接")
 			if t.Image == "" {
 				_, err := qrcode.New(t.URL, qrcode.Medium)

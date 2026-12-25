@@ -62,6 +62,140 @@ func TestChooseFromMemberLimitAndStickyBypass(t *testing.T) {
 	}
 }
 
+func TestChooseFromSkipsPendingSyncTargets(t *testing.T) {
+	targets := []Target{
+		{ID: "p1", Label: "待同步1", AutoManaged: true},
+		{ID: "r1", Label: "已就绪1", Image: "/media/0123456789abcdef0123456789abcdef", AutoManaged: true},
+		{ID: "p2", Label: "待同步2", AutoManaged: true, Device: "iOS"},
+	}
+
+	// Pending-sync target is skipped in sequence/round/random/device modes and even if pinned by sticky.
+	for _, mode := range []string{"sequence", "round", "random", "device"} {
+		got, ok, repeat := chooseFrom(targets, mode, "iOS", 0, "p1")
+		if !ok || repeat || got.ID != "r1" {
+			t.Fatalf("chooseFrom(mode=%s, prev=p1) = (%+v, %v, %v), want (r1, true, false)", mode, got, ok, repeat)
+		}
+	}
+
+	// Only pending-sync targets -> no target available.
+	onlyPending := []Target{
+		{ID: "p1", Label: "待同步1", AutoManaged: true},
+		{ID: "p2", Label: "待同步2", AutoManaged: true},
+	}
+	if got, ok, _ := chooseFrom(onlyPending, "sequence", "iOS", 0, ""); ok {
+		t.Fatalf("expected no available target for only pending-sync targets, got %+v", got)
+	}
+
+	// Once synced with an image, the target becomes allocatable immediately.
+	onlyPending[0].Image = "/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	got, ok, repeat := chooseFrom(onlyPending, "sequence", "iOS", 0, "")
+	if !ok || repeat || got.ID != "p1" {
+		t.Fatalf("chooseFrom after image synced = (%+v, %v, %v), want (p1, true, false)", got, ok, repeat)
+	}
+
+	// Tabbed mode skips a group whose targets are all pending-sync while keeping ready groups.
+	tabTargets := []Target{
+		{ID: "wx_pending", Group: "微信", Label: "微信待同步", AutoManaged: true},
+		{ID: "ali_ready", Group: "支付宝", Label: "支付宝已就绪", Image: "/media/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	}
+	items, ok, repeat := chooseTargets(Project{Tabs: true, Mode: "sequence", Targets: tabTargets}, "iOS", "wx_pending,ali_ready")
+	if !ok || !repeat || len(items) != 1 || items[0].ID != "ali_ready" {
+		t.Fatalf("chooseTargets with pending tab = (%+v, ok=%v, repeat=%v), want [ali_ready]", items, ok, repeat)
+	}
+}
+
+func runValidateProblem(q *request, p *Project, old Project) (prob problem, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if pr, ok := r.(problem); ok {
+				prob = pr
+				panicked = true
+				return
+			}
+			panic(r)
+		}
+	}()
+	q.validate(p, old)
+	return problem{}, false
+}
+
+func TestValidatePendingSyncPlaceholderUnit(t *testing.T) {
+	q := &request{app: &app{base: testBase}, user: User{ID: 1, Admin: true}}
+
+	// Manual group target without image or URL is rejected.
+	p1 := Project{Kind: "group", Title: "群1", Targets: []Target{{Label: "1群"}}}
+	if prob, bad := runValidateProblem(q, &p1, Project{}); !bad || prob.status != 400 {
+		t.Fatalf("expected 400 for manual empty group target, got panicked=%v prob=%+v", bad, prob)
+	}
+
+	// Service target with AutoManaged=true still cannot omit image/URL.
+	pSvc := Project{Kind: "service", Title: "客服1", Targets: []Target{{Label: "客服", AutoManaged: true}}}
+	if prob, bad := runValidateProblem(q, &pSvc, Project{}); !bad || prob.status != 400 {
+		t.Fatalf("expected 400 for empty service target even with AutoManaged, got panicked=%v prob=%+v", bad, prob)
+	}
+
+	// Group target with AutoManaged=true is allowed without image/URL.
+	pAuto := Project{Kind: "group", Title: "自动同步群", Targets: []Target{{Label: "待同步群1", AutoManaged: true, MemberLimit: 200}}}
+	if prob, bad := runValidateProblem(q, &pAuto, Project{}); bad {
+		t.Fatalf("expected pending-sync placeholder to pass validate, got %+v", prob)
+	}
+	if !pAuto.Targets[0].AutoManaged || !pAuto.Targets[0].pendingSync() || pAuto.Targets[0].ID == "" {
+		t.Fatalf("unexpected validated placeholder target: %+v", pAuto.Targets[0])
+	}
+
+	// Unsynced placeholder: unchecking AutoManaged without image/URL fails.
+	editUnchecked := pAuto
+	editUnchecked.Targets = []Target{{ID: pAuto.Targets[0].ID, Label: "待同步群1", AutoManaged: false}}
+	if prob, bad := runValidateProblem(q, &editUnchecked, pAuto); !bad || prob.status != 400 {
+		t.Fatalf("expected 400 when unchecking AutoManaged on empty target, got panicked=%v prob=%+v", bad, prob)
+	}
+
+	// Unsynced placeholder: unchecking AutoManaged while supplying URL converts to manual target.
+	editManual := pAuto
+	editManual.Targets = []Target{{ID: pAuto.Targets[0].ID, Label: "改手动", URL: "https://example.org/manual", AutoManaged: false}}
+	if prob, bad := runValidateProblem(q, &editManual, pAuto); bad {
+		t.Fatalf("expected manual conversion to pass validate, got %+v", prob)
+	}
+	if editManual.Targets[0].AutoManaged || editManual.Targets[0].pendingSync() {
+		t.Fatalf("expected AutoManaged=false after converting unsynced placeholder, got %+v", editManual.Targets[0])
+	}
+
+	// Synced target with telemetry: legacy PUT omitting AutoManaged preserves AutoManaged=true.
+	syncedOld := Project{
+		Kind:  "group",
+		Slug:  "grp-synced",
+		Title: "已同步群",
+		Targets: []Target{{
+			ID:          "t1",
+			Label:       "1群",
+			Image:       "https://cdn.example.org/qr.png",
+			ExternalKey: "10001@chatroom",
+			SyncedBy:    "node-1",
+			QRUpdatedAt: 1760000000,
+			AutoManaged: true,
+		}},
+	}
+	legacyEdit := syncedOld
+	legacyEdit.Targets = []Target{{
+		ID:          "t1",
+		Label:       "1群改名",
+		Image:       "https://cdn.example.org/qr.png",
+		AutoManaged: false,
+	}}
+	if prob, bad := runValidateProblem(q, &legacyEdit, syncedOld); bad {
+		t.Fatalf("expected legacy edit on synced target to pass, got %+v", prob)
+	}
+	if !legacyEdit.Targets[0].AutoManaged || legacyEdit.Targets[0].ExternalKey != "10001@chatroom" {
+		t.Fatalf("expected legacy edit to preserve AutoManaged and ExternalKey, got %+v", legacyEdit.Targets[0])
+	}
+
+	// MCP target mapping forwards auto_managed.
+	goTargets := toGoTargets([]mcpTargetInput{{Label: "MCP占位", AutoManaged: true, MemberLimit: 200}})
+	if len(goTargets) != 1 || !goTargets[0].AutoManaged || !goTargets[0].pendingSync() || goTargets[0].MemberLimit != 200 {
+		t.Fatalf("unexpected toGoTargets output: %+v", goTargets)
+	}
+}
+
 func TestDecodeSyncImageValidation(t *testing.T) {
 	pngBytes := makeTestPNG(t, 42)
 	b64 := base64.StdEncoding.EncodeToString(pngBytes)
@@ -148,8 +282,10 @@ func TestMCPSyncGroupTargetSchema(t *testing.T) {
 		}
 	}
 	tProps := targetArraySchema()["items"].(map[string]any)["properties"].(map[string]any)
-	if _, exists := tProps["member_limit"]; !exists {
-		t.Fatalf("targetArraySchema missing member_limit")
+	for _, field := range []string{"member_limit", "auto_managed"} {
+		if _, exists := tProps[field]; !exists {
+			t.Fatalf("targetArraySchema missing %s", field)
+		}
 	}
 }
 
@@ -389,4 +525,124 @@ func TestGroupTargetSyncFlow(t *testing.T) {
 	now = now.Add(time.Duration(syncAssetGraceSeconds+10) * time.Second)
 	f.app.runSyncMaintenance(context.Background())
 	f.call("GET", "/media/"+firstAssetID, nil, 404)
+}
+
+func TestGroupPendingSyncPlaceholderFlow(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 25, 15, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	f.app.now = func() time.Time { return now }
+
+	// Manual group target without image/url is still rejected.
+	f.call("POST", "/api/projects", Project{
+		Kind:    "group",
+		Title:   "缺少二维码",
+		Targets: []Target{{Label: "1群"}},
+	}, 400)
+
+	// Service project cannot bypass image/url check via AutoManaged.
+	f.call("POST", "/api/projects", Project{
+		Kind:    "service",
+		Title:   "客服占位非法",
+		Targets: []Target{{Label: "客服1", AutoManaged: true}},
+	}, 400)
+
+	// Group project allows creating pending-sync placeholder target(s) without image or url.
+	p := f.create(Project{
+		Kind:  "group",
+		Title: "自动同步群",
+		Mode:  "sequence",
+		Targets: []Target{
+			{Label: "待同步群1", AutoManaged: true, MemberLimit: 200},
+		},
+	})
+	if len(p.Targets) != 1 || !p.Targets[0].AutoManaged || p.Targets[0].Image != "" || p.Targets[0].URL != "" {
+		t.Fatalf("unexpected pending-sync placeholder target: %+v", p.Targets)
+	}
+	t1 := p.Targets[0].ID
+
+	// Public visitor gets 410 while the only target is pending sync (never 422 / empty QR).
+	guest := *f
+	guest.auth = nil
+	guest.call("GET", "/s/"+p.Slug, nil, 410)
+
+	// Editing an unsynced placeholder: unchecking AutoManaged without image/url fails.
+	badEdit := f.get(p.Slug)
+	badEdit.Targets[0].AutoManaged = false
+	f.call("PUT", "/api/projects/"+p.Slug, badEdit, 400)
+
+	// Adding a second unsynced placeholder, then converting it to a manual target succeeds.
+	cur := f.get(p.Slug)
+	cur.Targets = append(cur.Targets, Target{Label: "临时占位", AutoManaged: true})
+	cur = f.edit(cur)
+	cur.Targets[1].AutoManaged = false
+	cur.Targets[1].URL = "https://example.org/manual-group"
+	cur = f.edit(cur)
+	if cur.Targets[1].AutoManaged {
+		t.Fatalf("expected unsynced placeholder to allow turning off AutoManaged when converted to manual target")
+	}
+	// Remove manual target so only pending-sync target t1 remains for sync lifecycle checks.
+	cur.Targets = cur.Targets[:1]
+	cur = f.edit(cur)
+
+	// Plugin polls and sees Exists=true, AutoManaged=true, HasLiveAsset=false, QRUpdatedAt=0.
+	syncKey := f.scoped("group:read", "group:update", "assets:upload")
+	pollResp := parsed[syncPollResponse](t, syncKey.call("POST", "/api/sync/poll", object{
+		"WorkerID": "worker-1",
+		"Name":     "节点1",
+		"Targets": []object{
+			{"Slug": p.Slug, "TargetID": t1, "ExternalKey": "20001@chatroom"},
+		},
+	}, 200))
+	if len(pollResp.Targets) != 1 || pollResp.Targets[0].Role != "active" {
+		t.Fatalf("unexpected poll result: %+v", pollResp.Targets)
+	}
+	snap := pollResp.Targets[0].Target
+	if !snap.Exists || !snap.AutoManaged || snap.HasLiveAsset || snap.QRUpdatedAt != 0 {
+		t.Fatalf("unexpected pending-sync target snapshot: %+v", snap)
+	}
+	epoch, tok := pollResp.Targets[0].LeaseEpoch, pollResp.Targets[0].LeaseToken
+
+	// Member-only sync updates count but target still stays hidden from public visits until QR arrives.
+	syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":     "worker-1",
+		"TargetID":     t1,
+		"ExternalKey":  "20001@chatroom",
+		"MemberCount":  18,
+		"MemberSource": "memory",
+		"LeaseEpoch":   epoch,
+		"LeaseToken":   tok,
+	}, 200)
+	guest.call("GET", "/s/"+p.Slug, nil, 410)
+
+	// Uploading QR via sync activates the placeholder target for public routing immediately.
+	qrB64 := base64.StdEncoding.EncodeToString(makeTestPNG(t, 88))
+	syncRes := parsed[struct {
+		ImageChanged bool
+		Target       Target
+	}](t, syncKey.call("POST", "/api/projects/"+p.Slug+"/targets/sync", object{
+		"WorkerID":      "worker-1",
+		"TargetID":      t1,
+		"ExternalKey":   "20001@chatroom",
+		"MemberCount":   18,
+		"MemberSource":  "memory",
+		"QRImageBase64": qrB64,
+		"LeaseEpoch":    epoch,
+		"LeaseToken":    tok,
+	}, 200))
+	if !syncRes.ImageChanged || !strings.HasPrefix(syncRes.Target.Image, "/media/") {
+		t.Fatalf("expected QR upload to succeed: %+v", syncRes)
+	}
+
+	visitResp := guest.raw("GET", "/s/"+p.Slug, nil, "")
+	if visitResp.Code != http.StatusOK || !strings.Contains(visitResp.Body.String(), `data-id="`+t1+`"`) {
+		t.Fatalf("expected synced target to become publicly available, status=%d", visitResp.Code)
+	}
+
+	// Legacy PUT omitting AutoManaged still preserves AutoManaged=true once target has sync telemetry.
+	legacyEdit := f.get(p.Slug)
+	legacyEdit.Targets[0].AutoManaged = false
+	afterLegacy := f.edit(legacyEdit)
+	if !afterLegacy.Targets[0].AutoManaged {
+		t.Fatalf("expected synced target to preserve AutoManaged on legacy PUT")
+	}
 }
