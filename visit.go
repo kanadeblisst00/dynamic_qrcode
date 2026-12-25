@@ -347,7 +347,16 @@ func (q *request) visit() {
 	for i := range items {
 		if items[i].Image != "" {
 			items[i].Image = q.imageURL(items[i].Image)
-		} else if p.Kind == "group" || p.Kind == "service" {
+		} else if p.Kind == "group" {
+			png, e := encodeStyledGroupQR(items[i].URL, p.QRStyle, defaultGroupQRSize)
+			if e != nil {
+				png, e = qrcode.Encode(items[i].URL, qrcode.Medium, 480)
+			}
+			if e != nil {
+				fail(422, "链接过长，无法生成二维码")
+			}
+			items[i].Image = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+		} else if p.Kind == "service" {
 			png, e := qrcode.Encode(items[i].URL, qrcode.Medium, 480)
 			if e != nil {
 				fail(422, "链接过长，无法生成二维码")
@@ -365,7 +374,11 @@ func (q *request) visit() {
 	if cover == "" {
 		cover = items[0].Image
 	}
-	render(q.w, 200, object{"P": p, "Items": items, "Cover": cover, "Receipt": receipt, "Online": online})
+	qrStyle := ""
+	if p.Kind == "group" {
+		qrStyle = normalizeQRStyle(p.QRStyle)
+	}
+	render(q.w, 200, object{"P": p, "Items": items, "Cover": cover, "Receipt": receipt, "Online": online, "QRStyle": qrStyle})
 }
 func (q *request) event() {
 	var in struct{ Action, Target string }

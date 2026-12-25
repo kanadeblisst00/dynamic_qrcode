@@ -34,6 +34,7 @@ type Target struct {
 	QRNote                               string `json:",omitempty"`
 	QRSourceURL                          string `json:",omitempty"`
 	QRImageHash                          string `json:",omitempty"`
+	QRStyle                              string `json:",omitempty"`
 	ExternalKey                          string `json:",omitempty"`
 	AutoManaged                          bool   `json:",omitempty"`
 }
@@ -50,7 +51,8 @@ type Project struct {
 	Slug, Kind, Title, Note, Mode, Audience, Fallback, Merge, Hours, Cover string
 	Domain, Entry, Landing                                                 string
 	Disabled, Sticky, Notify, Tabs                                         bool
-	ShowMemberCount                                                        bool `json:",omitempty"`
+	ShowMemberCount                                                        bool   `json:",omitempty"`
+	QRStyle                                                                string `json:",omitempty"`
 	Expires, Created, Updated                                              int64
 	Limit, Version, Hits, Today, Actions                                   int
 	Targets                                                                []Target
@@ -137,6 +139,12 @@ func (q *request) validate(p *Project, old Project) {
 	require(slices.Contains(validModes, p.Mode), "分配模式无效")
 	require(!p.Tabs || p.Kind == "group" || p.Kind == "service", "仅群活码和客服码支持分组标签页")
 	require(!p.ShowMemberCount || p.Kind == "group", "仅群活码支持展示群人数")
+	p.QRStyle = strings.TrimSpace(p.QRStyle)
+	if p.QRStyle == "" && old.Slug != "" && old.QRStyle != "" && isValidQRStyle(old.QRStyle) {
+		p.QRStyle = old.QRStyle
+	}
+	require(isValidQRStyle(p.QRStyle), "二维码样式无效")
+	require(p.QRStyle == "" || p.Kind == "group", "仅群活码支持设置二维码样式")
 	require(slices.Contains(validAudiences, p.Audience), "访问限制无效")
 	require(p.Hours == "" || hoursRE.MatchString(p.Hours), "请使用 09:00-18:00 格式")
 	require(len(p.Pool) == 0 || p.Kind == "short" && len(p.Pool) <= 50 && p.Landing == "", "轮询落地域名时请留空固定落地域名")
@@ -201,7 +209,7 @@ func (q *request) validate(p *Project, old Project) {
 			require(t.Group != "", "开启分组标签页后，请为每个目标填写分组名称")
 		}
 		require(t.Limit >= 0 && t.MemberLimit >= 0 && t.MemberCount >= 0 && len(t.Label) <= 500, "请检查目标内容及阈值")
-		require(len(t.QRNote) <= 500 && len(t.ExternalKey) <= 256 && !hasControlRune(t.ExternalKey) && len(t.QRImageHash) <= 128 && len(t.SyncedBy) <= 128, "请检查群活码同步字段")
+		require(len(t.QRNote) <= 500 && len(t.ExternalKey) <= 256 && !hasControlRune(t.ExternalKey) && len(t.QRImageHash) <= 128 && len(t.QRStyle) <= 32 && len(t.SyncedBy) <= 128, "请检查群活码同步字段")
 		require(t.MemberSource == "" || t.MemberSource == "memory" || t.MemberSource == "database", "群人数来源字段无效")
 		require(t.QRSourceURL == "" || httpURL(t.QRSourceURL), "群二维码原始链接格式无效")
 		require(t.MemberUpdatedAt >= 0 && t.QRUpdatedAt >= 0 && t.QRExpiresAt >= 0, "同步时间戳无效")
@@ -209,7 +217,7 @@ func (q *request) validate(p *Project, old Project) {
 			t.MemberCount, t.MemberLimit = 0, 0
 			t.MemberUpdatedAt, t.QRUpdatedAt, t.QRExpiresAt = 0, 0, 0
 			t.MemberSource, t.SyncedBy = "", ""
-			t.QRNote, t.QRSourceURL, t.QRImageHash, t.ExternalKey = "", "", "", ""
+			t.QRNote, t.QRSourceURL, t.QRImageHash, t.QRStyle, t.ExternalKey = "", "", "", "", ""
 			t.AutoManaged = false
 		} else {
 			if prev != nil {
@@ -246,10 +254,14 @@ func (q *request) validate(p *Project, old Project) {
 					if t.QRImageHash == "" {
 						t.QRImageHash = prev.QRImageHash
 					}
+					if t.QRStyle == "" {
+						t.QRStyle = prev.QRStyle
+					}
 				} else {
 					// Manually replacing the image invalidates the previous auto-synced hash/expiry metadata.
 					t.QRImageHash = ""
 					t.QRSourceURL = ""
+					t.QRStyle = ""
 					t.QRExpiresAt = 0
 					t.QRNote = ""
 					t.QRUpdatedAt = 0
@@ -434,7 +446,9 @@ func (q *request) save() {
 		}
 		p.Slug = slug
 		q.validate(&p, old)
+		retired := q.refreshSyncedQRStyles(&p, old)
 		q.update(p)
+		q.retireUnreferencedAssets(retired)
 		p = q.load(slug)
 	} else {
 		p = q.insert(p)
@@ -657,6 +671,69 @@ func (q *request) assetExists(assetID string) bool {
 	return ok
 }
 
+func (q *request) retireUnreferencedAssets(assetIDs []string) []string {
+	if len(assetIDs) == 0 {
+		return nil
+	}
+	now := q.unix()
+	var retired []string
+	seen := make(map[string]bool, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if assetID == "" || seen[assetID] {
+			continue
+		}
+		seen[assetID] = true
+		path := "/media/" + assetID
+		var used bool
+		check(q.row(`SELECT EXISTS(SELECT 1 FROM projects WHERE owner=$1 AND (
+			data->>'Cover'=$2 OR EXISTS(
+				SELECT 1 FROM jsonb_array_elements(COALESCE(data->'Targets','[]'::jsonb)) AS item WHERE item->>'Image'=$2
+			)
+		))`, q.user.ID, path).Scan(&used))
+		if !used {
+			q.exec(`INSERT INTO retired_assets(asset_id,owner,delete_at) VALUES($1,$2,$3)
+				ON CONFLICT (asset_id) DO UPDATE SET delete_at=LEAST(retired_assets.delete_at, excluded.delete_at)`,
+				assetID, q.user.ID, now+syncAssetGraceSeconds)
+			retired = append(retired, assetID)
+		}
+	}
+	return retired
+}
+
+// refreshSyncedQRStyles re-renders synced group QR assets immediately when a project's
+// QRStyle changes (or a target has an outdated style tag) while preserving QRImageHash.
+func (q *request) refreshSyncedQRStyles(p *Project, old Project) []string {
+	if p.Kind != "group" || !q.user.can("assets") || !q.permitted("assets:upload") {
+		return nil
+	}
+	wantTag := qrStyleAssetTag(p.QRStyle)
+	oldByID := make(map[string]Target, len(old.Targets))
+	for _, item := range old.Targets {
+		if item.ID != "" {
+			oldByID[item.ID] = item
+		}
+	}
+	var retired []string
+	for i := range p.Targets {
+		t := &p.Targets[i]
+		prev, ok := oldByID[t.ID]
+		if !ok || t.Image != prev.Image || !mediaRE.MatchString(t.Image) || t.QRSourceURL == "" || t.QRStyle == wantTag {
+			continue
+		}
+		styled, err := encodeStyledGroupQR(t.QRSourceURL, p.QRStyle, defaultGroupQRSize)
+		if err != nil {
+			continue
+		}
+		oldAssetID := strings.TrimPrefix(t.Image, "/media/")
+		newID := token(16)
+		q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+".png", "image/png", styled)
+		t.Image = "/media/" + newID
+		t.QRStyle = wantTag
+		retired = append(retired, oldAssetID)
+	}
+	return retired
+}
+
 func (q *request) syncTarget() {
 	q.login()
 	p := q.owned(q.r.PathValue("slug"))
@@ -787,43 +864,66 @@ func (q *request) syncTarget() {
 
 	imageChanged := false
 	needImageUpload := false
+	desiredStyleTag := qrStyleAssetTag(p.QRStyle)
 
 	switch {
 	case hasImagePayload:
 		raw, mime, ext, ok := decodeSyncImage(*in.QRImageBase64)
 		require(ok, "二维码图片格式无效或超出限制（支持 5 MB 内 JPG/PNG/GIF）")
 		sha := digestBytes(raw)
-		if !created && hasLiveAsset && t.QRImageHash == sha {
+		sameRawHash := !created && hasLiveAsset && t.QRImageHash == sha
+		renderURL := qrURL
+		if renderURL == "" && sameRawHash {
+			renderURL = t.QRSourceURL
+		}
+		urlChanged := qrURL != "" && t.QRSourceURL != qrURL
+		needStyleUpgrade := renderURL != "" && t.QRStyle != desiredStyleTag
+		if sameRawHash && !urlChanged && !needStyleUpgrade {
 			if qrURL != "" {
 				t.QRSourceURL = qrURL
 			}
 		} else {
 			q.allow("assets")
 			q.need("assets:upload")
+			storedBytes, storedMime, storedExt, storedStyle := raw, mime, ext, ""
+			if renderURL != "" {
+				if styled, err := encodeStyledGroupQR(renderURL, p.QRStyle, defaultGroupQRSize); err == nil {
+					storedBytes, storedMime, storedExt, storedStyle = styled, "image/png", ".png", desiredStyleTag
+				}
+			}
 			newID := token(16)
-			q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+ext, mime, raw)
+			q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+storedExt, storedMime, storedBytes)
 			t.Image = "/media/" + newID
 			t.QRImageHash = sha
+			t.QRStyle = storedStyle
 			t.QRUpdatedAt = now
 			if qrURL != "" {
 				t.QRSourceURL = qrURL
+			} else if !sameRawHash {
+				t.QRSourceURL = ""
 			}
 			imageChanged = true
 		}
 	case hasURLPayload:
-		if !created && hasLiveAsset && t.QRSourceURL == qrURL {
-			// Unchanged source URL with live asset; skip regeneration.
+		if !created && hasLiveAsset && t.QRSourceURL == qrURL && t.QRStyle == desiredStyleTag {
+			// Unchanged source URL with styled live asset; skip regeneration.
 		} else {
 			q.allow("assets")
 			q.need("assets:upload")
-			png, err := qrcode.Encode(qrURL, qrcode.Medium, 480)
-			require(err == nil, "二维码链接过长，无法生成图片")
+			png, err := encodeStyledGroupQR(qrURL, p.QRStyle, defaultGroupQRSize)
+			storedStyle := desiredStyleTag
+			if err != nil {
+				png, err = qrcode.Encode(qrURL, qrcode.Medium, 480)
+				require(err == nil, "二维码链接过长，无法生成图片")
+				storedStyle = ""
+			}
 			sha := digestBytes(png)
 			newID := token(16)
 			q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+".png", "image/png", png)
 			t.Image = "/media/" + newID
 			t.QRSourceURL = qrURL
 			t.QRImageHash = sha
+			t.QRStyle = storedStyle
 			t.QRUpdatedAt = now
 			imageChanged = true
 		}
@@ -832,6 +932,15 @@ func (q *request) syncTarget() {
 			wantHash := strings.TrimSpace(*in.QRImageHash)
 			if wantHash != "" && (!hasLiveAsset || t.QRImageHash != wantHash) {
 				needImageUpload = true
+			}
+		}
+		if !needImageUpload && !created && hasLiveAsset && t.QRSourceURL != "" && t.QRStyle != desiredStyleTag && q.user.can("assets") && q.permitted("assets:upload") {
+			if styled, err := encodeStyledGroupQR(t.QRSourceURL, p.QRStyle, defaultGroupQRSize); err == nil {
+				newID := token(16)
+				q.exec("INSERT INTO assets(id,owner,name,mime,content) VALUES($1,$2,$3,$4,$5)", newID, q.user.ID, "group-"+t.ID+".png", "image/png", styled)
+				t.Image = "/media/" + newID
+				t.QRStyle = desiredStyleTag
+				imageChanged = true
 			}
 		}
 	}
@@ -899,17 +1008,8 @@ func (q *request) syncTarget() {
 	retiredOldAsset := ""
 	cleanupOld := in.CleanupOldAsset == nil || *in.CleanupOldAsset
 	if cleanupOld && imageChanged && oldAssetID != "" && oldImage != t.Image {
-		var used bool
-		check(q.row(`SELECT EXISTS(SELECT 1 FROM projects WHERE owner=$1 AND (
-			data->>'Cover'=$2 OR EXISTS(
-				SELECT 1 FROM jsonb_array_elements(COALESCE(data->'Targets','[]'::jsonb)) AS item WHERE item->>'Image'=$2
-			)
-		))`, q.user.ID, oldImage).Scan(&used))
-		if !used {
-			q.exec(`INSERT INTO retired_assets(asset_id,owner,delete_at) VALUES($1,$2,$3)
-				ON CONFLICT (asset_id) DO UPDATE SET delete_at=LEAST(retired_assets.delete_at, excluded.delete_at)`,
-				oldAssetID, q.user.ID, now+syncAssetGraceSeconds)
-			retiredOldAsset = oldAssetID
+		if retired := q.retireUnreferencedAssets([]string{oldAssetID}); len(retired) > 0 {
+			retiredOldAsset = retired[0]
 		}
 	}
 

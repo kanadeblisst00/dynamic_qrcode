@@ -14,7 +14,7 @@
 {{if .P.Tabs}}<div class="tab-bar" role="tablist" aria-label="切换二维码分组">{{range $i, $it := .Items}}<button type="button" class="tab-btn{{if eq $i 0}} active{{end}}" role="tab" aria-selected="{{if eq $i 0}}true{{else}}false{{end}}" tabindex="{{if eq $i 0}}0{{else}}-1{{end}}" aria-controls="panel-{{$it.ID}}" id="tab-{{$it.ID}}" data-tab="{{$it.ID}}">{{$it.Group}}</button>{{end}}</div>{{end}}
 <div class="{{.P.Mode}}{{if .P.Tabs}} tabbed{{end}}" id="slides">{{range $i, $it := .Items}}
 <article data-id="{{$it.ID}}"{{if $.P.Tabs}} id="panel-{{$it.ID}}" role="tabpanel" aria-labelledby="tab-{{$it.ID}}"{{if ne $i 0}} hidden{{end}}{{end}}>
-{{if $it.Image}}<div class="qr-frame"><img class="scan" alt="{{if $it.Label}}{{$it.Label}}{{else if $it.Group}}{{$it.Group}}{{else}}推广图片{{end}}" src="{{safe $it.Image}}"></div>{{end}}
+{{if $it.Image}}<div class="qr-frame"{{if $.QRStyle}} data-qr-style="{{$.QRStyle}}"{{end}}><i class="qr-corner tl" aria-hidden="true"></i><i class="qr-corner tr" aria-hidden="true"></i><i class="qr-corner bl" aria-hidden="true"></i><i class="qr-corner br" aria-hidden="true"></i><img class="scan" alt="{{if $it.Label}}{{$it.Label}}{{else if $it.Group}}{{$it.Group}}{{else}}推广图片{{end}}" src="{{safe $it.Image}}"></div>{{end}}
 {{if $it.Label}}<h3>{{$it.Label}}</h3>{{end}}
 {{if and $.P.ShowMemberCount (eq $.P.Kind "group") (gt $it.MemberUpdatedAt 0)}}<p class="member-badge">当前群人数：<b>{{$it.MemberCount}}</b>{{if gt $it.MemberLimit 0}} / {{$it.MemberLimit}}{{end}} 人</p>{{end}}
 {{if or (eq $.P.Kind "group") (eq $.P.Kind "service")}}<p class="scan-tip">长按识别或保存二维码</p>{{end}}

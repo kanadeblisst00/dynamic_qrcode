@@ -641,6 +641,7 @@ type mcpProjectInput struct {
 	Notify          bool             `json:"notify"`
 	Tabs            bool             `json:"tabs"`
 	ShowMemberCount bool             `json:"show_member_count"`
+	QRStyle         string           `json:"qr_style"`
 	Expires         int64            `json:"expires"`
 	Limit           int              `json:"limit"`
 	Version         int              `json:"version"`
@@ -670,6 +671,7 @@ func (in mcpProjectInput) toProject() Project {
 		Notify:          in.Notify,
 		Tabs:            in.Tabs,
 		ShowMemberCount: in.ShowMemberCount,
+		QRStyle:         in.QRStyle,
 		Expires:         in.Expires,
 		Limit:           in.Limit,
 		Version:         in.Version,
@@ -729,6 +731,7 @@ func projectPropsSchema(includeSlug, includeKind, includeRevision bool) map[stri
 		"notify":   map[string]any{"type": "boolean", "description": "达到阈值时触发通知"},
 		"tabs":              map[string]any{"type": "boolean", "description": "开启分组标签页展示（仅 group 和 service 支持，按目标 group 分组切换）"},
 		"show_member_count": map[string]any{"type": "boolean", "description": "是否在公开落地页展示当前群人数（仅 group 支持，默认关闭）"},
+		"qr_style":          map[string]any{"type": "string", "enum": []string{"", "wechat", "emerald", "dots", "amber", "coral"}, "description": "群活码二维码样式（仅 group 支持：wechat 微信经典黑、emerald 翡翠新韵、dots 科技圆点风、amber 鎏金黑爵、coral 霞光律动）"},
 		"expires":           map[string]any{"type": "integer", "minimum": 0, "description": "到期时间戳（Unix 秒，0 表示长期有效）"},
 		"limit":    map[string]any{"type": "integer", "minimum": 0, "description": "总访问上限（0 表示不限）"},
 		"targets":  targetArraySchema(),

@@ -345,6 +345,16 @@ func (a *app) routes() http.Handler {
 		webFS.ServeHTTP(w, r)
 	})
 	mux.HandleFunc("GET /healthz", a.healthz)
+	mux.HandleFunc("GET /api/qr-preview/{style}", func(w http.ResponseWriter, r *http.Request) {
+		pngBytes, ok := qrStylePreviewPNG(r.PathValue("style"))
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(pngBytes)
+	})
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		http.ServeFileFS(w, r, files, "web/mark.svg")
