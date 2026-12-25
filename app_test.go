@@ -744,6 +744,61 @@ func TestStaleConsoleActions(t *testing.T) {
 	}
 }
 
+func TestProjectViewFetchLatest(t *testing.T) {
+	f := setup(t)
+	p := f.create(sample("group"))
+	f.call("GET", "/s/"+p.Slug, nil, 200)
+
+	p.Title = "后台同步后的新标题"
+	updated := f.edit(p)
+	if updated.Version <= p.Version {
+		t.Fatalf("expected version to advance: old=%d new=%d", p.Version, updated.Version)
+	}
+
+	// Omitting version while keeping project ID fetches the latest snapshot without Visits.
+	res := f.call("GET", fmt.Sprintf("/api/projects/%s?project=%d&view=project", p.Slug, p.ProjectID), nil, 200)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(res.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasVisits := raw["Visits"]; hasVisits {
+		t.Fatal("view=project must not return Visits payload")
+	}
+	var got Project
+	if err := json.Unmarshal(raw["Project"], &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != updated.Title || got.Version != updated.Version || got.Hits != 1 {
+		t.Fatalf("unexpected fresh project: %+v", got)
+	}
+
+	// view=visits without version also succeeds after background version bump.
+	visitsRes := f.call("GET", fmt.Sprintf("/api/projects/%s?project=%d&view=visits", p.Slug, p.ProjectID), nil, 200)
+	var detailPayload struct {
+		Project Project
+		Visits  []map[string]any
+	}
+	if err := json.Unmarshal(visitsRes.Body.Bytes(), &detailPayload); err != nil {
+		t.Fatal(err)
+	}
+	if detailPayload.Project.Version != updated.Version || len(detailPayload.Visits) != 1 {
+		t.Fatalf("unexpected visits payload: version=%d visits=%d", detailPayload.Project.Version, len(detailPayload.Visits))
+	}
+
+	// Invalid view still returns 400.
+	f.call("GET", "/api/projects/"+p.Slug+"?view=unknown", nil, 400)
+
+	// Deleting and recreating the same slug rejects stale project ID with 409.
+	f.call("DELETE", fmt.Sprintf("/api/projects/%s?project=%d&version=%d", p.Slug, updated.ProjectID, updated.Version), nil, 200)
+	replacement := sample("group")
+	replacement.Slug = p.Slug
+	next := f.create(replacement)
+	if next.ProjectID == p.ProjectID {
+		t.Fatal("expected recreated project to receive new ProjectID")
+	}
+	f.call("GET", fmt.Sprintf("/api/projects/%s?project=%d&view=project", p.Slug, p.ProjectID), nil, 409)
+}
+
 func TestRegistrationToggle(t *testing.T) {
 	f := setup(t)
 	anon := *f

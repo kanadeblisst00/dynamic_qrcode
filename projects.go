@@ -505,8 +505,12 @@ func (q *request) details() {
 	q.need(p.Kind + ":read")
 	q.checkRevision(p)
 	view := q.r.URL.Query().Get("view")
-	require(view == "" || view == "visits", "无效的详情类型")
+	require(view == "" || view == "visits" || view == "project", "无效的详情类型")
 	q.summaries(&p)
+	if view == "project" {
+		q.send(object{"Project": p})
+		return
+	}
 	type Visit struct {
 		IP, Province, City, Device, App, Campaign, Target string
 		Count                                             int

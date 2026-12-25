@@ -34,6 +34,7 @@ import {
   deviceLabel,
   showLightBox,
   setHiddenDisabled,
+  onPageResume,
 } from './ui.js'
 import { pickAsset } from './tools.js'
 
@@ -164,9 +165,19 @@ async function openSyncNodesModal(c, onChanged) {
   const d = modal('群活码协同同步节点', '<div class="loading">正在加载节点状态…</div>', null, '', 'dialog', {
     size: 'wide',
   })
+  const form = $('form', d)
+  const reqSeq = ++dialogRequestSeq
   async function loadNodes() {
-    const data = await api('sync/status')
-    if (!d.isConnected || !d.open) return
+    let data
+    try {
+      data = await api('sync/status')
+    } catch (error) {
+      if (reqSeq !== dialogRequestSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+      return
+    }
+    if (reqSeq !== dialogRequestSeq || !form?.isConnected || !d.open) return
     const workers = data.Workers || []
     const projects = data.Projects || {}
     const onlineCount = workers.filter((w) => w.Online).length
@@ -205,7 +216,7 @@ async function openSyncNodesModal(c, onChanged) {
         await api('sync/workers/' + encodeURIComponent(wid), 'DELETE')
         toast('同步节点已移除', 'ok')
         if (onChanged) await onChanged()
-        if (d.isConnected && d.open) await loadNodes()
+        if (reqSeq === dialogRequestSeq && form.isConnected && d.open) await loadNodes()
       })
     }
   }
@@ -328,7 +339,44 @@ function targetHTML(k, t) {
     ${limitsSection}
   </fieldset>`
 }
+let dialogRequestSeq = 0
+
+export function syncNavCounts(projects) {
+  if (!Array.isArray(projects)) return
+  const counts = Object.create(null)
+  for (const p of projects) counts[p.Kind] = (counts[p.Kind] || 0) + 1
+  for (const k of Object.keys(descriptions)) {
+    const link = $(`aside nav a[href="#${k}"]`)
+    if (!link) continue
+    const n = counts[k] || 0
+    let em = $('.nav-count', link)
+    if (n > 0) {
+      if (!em) {
+        em = document.createElement('em')
+        em.className = 'nav-count'
+        link.append(em)
+      }
+      em.textContent = String(n)
+    } else if (em) {
+      em.remove()
+    }
+  }
+}
+
+function syncCachedProject(c, fresh) {
+  if (!fresh?.Slug || !Array.isArray(c.projects)) return
+  const idx = c.projects.findIndex((item) => item.Slug === fresh.Slug)
+  if (idx >= 0) {
+    if (JSON.stringify(c.projects[idx]) === JSON.stringify(fresh)) return
+    c.projects[idx] = fresh
+  } else {
+    c.projects.unshift(fresh)
+  }
+  c.onProjectsChange?.()
+}
+
 export function edit(c, k, p = {}) {
+  dialogRequestSeq++
   const rawDomains = [...(c.state.Settings.Domains || [])]
   for (const dm of [p.Domain, p.Entry, p.Landing, ...(p.Pool || [])]) {
     if (dm && !rawDomains.includes(dm)) rawDomains.push(dm)
@@ -1031,6 +1079,7 @@ export function edit(c, k, p = {}) {
   })
 }
 function share(p) {
+  dialogRequestSeq++
   const qrSrc = `/qr/${encodeURIComponent(p.Slug)}${p.Version ? '?v=' + p.Version : ''}`
   const d = modal(
     '分享' + names[p.Kind],
@@ -1046,38 +1095,108 @@ function share(p) {
 }
 const projectPath = (p, action = '') =>
   `projects/${encodeURIComponent(p.Slug)}${action}?project=${p.ProjectID}&version=${p.Version}`
+const projectReadPath = (p, view = '') =>
+  `projects/${encodeURIComponent(p.Slug)}?project=${p.ProjectID}${view ? '&view=' + view : ''}`
 
-function openMore(c, p) {
-  const menu = modal(
-    esc(p.Title),
-    `<div class="action-sheet">
-      <button type="button" class="action-sheet-item" id="info">${icon('analytics', 18)}<span><b>访问详情</b><small>查看目标分流、同步状态与最近访客来源</small></span></button>
-      <button type="button" class="action-sheet-item" id="direct">${icon('copy', 18)}<span><b>复制推广链接</b><small>${esc(p.URL)}</small></span></button>
-      <button type="button" class="action-sheet-item" id="status">${icon('power', 18)}<span><b>${p.Disabled ? '启用项目' : '停用项目'}</b><small>${p.Disabled ? '恢复对外访问与正常分流' : '暂停访问，访客将看到提示或跳转备用链接'}</small></span></button>
-      <div class="action-sheet-sep"></div>
-      <button type="button" class="action-sheet-item danger" id="delete">${icon('trash', 18)}<span><b>删除项目</b><small>永久删除本项目及其全部访问统计数据</small></span></button>
-    </div>`,
-    null,
-    '',
-    'dialog',
-    { size: 'compact', subtitle: `${names[p.Kind]} · /s/${p.Slug}` },
-  )
-  const form = $('form', menu)
-  bindAction($('#info', menu), () => detail(c, p))
-  $('#direct', menu).onclick = () => copy(p.URL)
-  bindAction($('#status', menu), async () => {
-    await post(projectPath(p, '/status'), { Disabled: !p.Disabled })
-    toast(p.Disabled ? '项目已启用' : '项目已停用', 'ok')
-    if (form.isConnected && menu.open) menu.close()
-    await c.refresh()
+async function openEdit(c, p) {
+  const d = modal('编辑' + names[p.Kind], '<div class="loading">正在加载最新配置…</div>', null, '', 'dialog', {
+    size: 'wide',
   })
-  bindAction($('#delete', menu), async () => {
-    if (!(await confirmModal('删除项目', `确认永久删除「${p.Title}」及其全部访问数据？`, '确认删除'))) return
-    await api(projectPath(p), 'DELETE')
-    toast('项目已删除', 'ok')
-    if (form.isConnected && menu.open) menu.close()
-    await c.refresh()
+  const form = $('form', d)
+  const reqSeq = ++dialogRequestSeq
+  try {
+    const { Project: fresh } = await api(projectReadPath(p, 'project'))
+    if (reqSeq !== dialogRequestSeq || !form?.isConnected || !d.open) return
+    syncCachedProject(c, fresh)
+    edit(c, fresh.Kind, fresh)
+  } catch (error) {
+    if (reqSeq !== dialogRequestSeq || !form?.isConnected || !d.open) return
+    d.close()
+    toast(error.message)
+    if (/不存在|已变更|已更新/.test(error.message)) c.refresh().catch(() => {})
+  }
+}
+
+async function openShare(c, p) {
+  const d = modal('分享' + names[p.Kind], '<div class="loading">正在加载分享信息…</div>', null, '', 'dialog', {
+    size: 'share',
   })
+  const form = $('form', d)
+  const reqSeq = ++dialogRequestSeq
+  try {
+    const { Project: fresh } = await api(projectReadPath(p, 'project'))
+    if (reqSeq !== dialogRequestSeq || !form?.isConnected || !d.open) return
+    syncCachedProject(c, fresh)
+    share(fresh)
+  } catch (error) {
+    if (reqSeq !== dialogRequestSeq || !form?.isConnected || !d.open) return
+    d.close()
+    toast(error.message)
+    if (/不存在|已变更|已更新/.test(error.message)) c.refresh().catch(() => {})
+  }
+}
+
+async function openMore(c, p) {
+  const d = modal(esc(p.Title), '<div class="loading">正在加载最新状态…</div>', null, '', 'dialog', {
+    size: 'compact',
+  })
+  const loadingForm = $('form', d)
+  const reqSeq = ++dialogRequestSeq
+  try {
+    const { Project: fresh } = await api(projectReadPath(p, 'project'))
+    if (reqSeq !== dialogRequestSeq || !loadingForm?.isConnected || !d.open) return
+    syncCachedProject(c, fresh)
+    const menu = modal(
+      esc(fresh.Title),
+      `<div class="action-sheet">
+        <button type="button" class="action-sheet-item" id="info">${icon('analytics', 18)}<span><b>访问详情</b><small>查看目标分流、同步状态与最近访客来源</small></span></button>
+        <button type="button" class="action-sheet-item" id="direct">${icon('copy', 18)}<span><b>复制推广链接</b><small>${esc(fresh.URL)}</small></span></button>
+        <button type="button" class="action-sheet-item" id="status">${icon('power', 18)}<span><b>${fresh.Disabled ? '启用项目' : '停用项目'}</b><small>${fresh.Disabled ? '恢复对外访问与正常分流' : '暂停访问，访客将看到提示或跳转备用链接'}</small></span></button>
+        <div class="action-sheet-sep"></div>
+        <button type="button" class="action-sheet-item danger" id="delete">${icon('trash', 18)}<span><b>删除项目</b><small>永久删除本项目及其全部访问统计数据</small></span></button>
+      </div>`,
+      null,
+      '',
+      'dialog',
+      { size: 'compact', subtitle: `${names[fresh.Kind]} · /s/${fresh.Slug}` },
+    )
+    const form = $('form', menu)
+    bindAction($('#info', menu), () => detail(c, fresh))
+    $('#direct', menu).onclick = () => copy(fresh.URL)
+    bindAction($('#status', menu), async () => {
+      await post(projectPath(fresh, '/status'), { Disabled: !fresh.Disabled })
+      toast(fresh.Disabled ? '项目已启用' : '项目已停用', 'ok')
+      if (form.isConnected && menu.open) menu.close()
+      await c.refresh()
+    })
+    bindAction($('#delete', menu), async () => {
+      if (!(await confirmModal('删除项目', `确认永久删除「${fresh.Title}」及其全部访问数据？`, '确认删除'))) return
+      await api(projectPath(fresh), 'DELETE')
+      toast('项目已删除', 'ok')
+      if (form.isConnected && menu.open) menu.close()
+      await c.refresh()
+    })
+  } catch (error) {
+    if (reqSeq !== dialogRequestSeq || !loadingForm?.isConnected || !d.open) return
+    d.close()
+    toast(error.message)
+    if (/不存在|已变更|已更新/.test(error.message)) c.refresh().catch(() => {})
+  }
+}
+
+async function openDetail(c, p) {
+  const d = modal('访问详情', '<div class="loading">正在加载访问明细…</div>', null, '', 'dialog', {
+    size: 'wide',
+  })
+  const form = $('form', d)
+  try {
+    await detail(c, p)
+  } catch (error) {
+    if (!form?.isConnected || !d.open) return
+    d.close()
+    toast(error.message)
+    if (/不存在|已变更|已更新/.test(error.message)) c.refresh().catch(() => {})
+  }
 }
 
 function bindAction(button, action) {
@@ -1096,11 +1215,13 @@ function bindAction(button, action) {
 
 async function detail(c, p) {
   const previous = $('#dialog form')
+  const reqSeq = ++dialogRequestSeq
   const [{ Visits, Project: x }, syncData] = await Promise.all([
-    api(projectPath(p) + '&view=visits'),
+    api(projectReadPath(p, 'visits')),
     p.Kind === 'group' ? api('sync/status?slug=' + encodeURIComponent(p.Slug)).catch(() => null) : null,
   ])
-  if (!previous?.isConnected || !$('#dialog').open) return
+  if (reqSeq !== dialogRequestSeq || !previous?.isConnected || !$('#dialog').open) return
+  syncCachedProject(c, x)
   const syncProj = syncData?.Projects?.[x.Slug]
   const syncWorkers = syncData?.Workers || []
   const leaseByKey = new Map()
@@ -1248,28 +1369,30 @@ export function projectRows(c, list, selectable = false, syncProjects = null) {
       case 'copy':
         return copy(p.URL)
       case 'edit':
-        return edit(c, p.Kind, p)
+        return openEdit(c, p)
       case 'share':
-        return share(p)
+        return openShare(c, p)
       case 'detail':
-        modal('访问详情', '<div class="loading">正在加载访问明细…</div>', null, '', 'dialog', { size: 'wide' })
-        return detail(c, p)
+        return openDetail(c, p)
     }
     return openMore(c, p)
   }
 }
 export function projectList(c) {
-  const { page, projects, main } = c
-  const list = projects.filter((p) => p.Kind === page)
+  const { page, main } = c
+  const getList = () => (c.projects || []).filter((p) => p.Kind === page)
   let statusFilter = 'all'
   let sortBy = 'updated'
   let keyword = ''
   let syncProjects = null
+  let listMutationSeq = 0
+  const computeSnapshot = (items, syncMap) => JSON.stringify([items || [], syncMap || null])
+  let lastSnapshot = computeSnapshot(c.projects, syncProjects)
 
   const getFiltered = () => {
     const nowSec = Date.now() / 1000
     const q = keyword.trim().toLowerCase()
-    const out = list.filter((p) => {
+    const out = getList().filter((p) => {
       const expired = !!(p.Expires && p.Expires <= nowSec)
       const active = !p.Disabled && !expired
       if (statusFilter === 'active' && !active) return false
@@ -1283,6 +1406,7 @@ export function projectList(c) {
     return out
   }
 
+  const initialList = getList()
   main.innerHTML =
     heading(
       names[page],
@@ -1291,7 +1415,7 @@ export function projectList(c) {
     ) +
     `<section class="panel" id="proj-panel">
       <div class="spread toolbar">
-        <h2>全部项目 <small id="proj-count">${list.length}</small></h2>
+        <h2>全部项目 <small id="proj-count">${initialList.length}</small></h2>
         <div class="actions list-tools">
           <div class="segments" id="proj-status">
             <button type="button" class="selected" data-st="all">全部</button>
@@ -1317,11 +1441,26 @@ export function projectList(c) {
     await c.refresh()
   })
   const redrawRows = () => {
+    const panel = $('#proj-panel', c.main)
+    if (!panel?.isConnected) return
+    const checkedSlugs = new Set($$('[data-batch-item]:checked', panel).map((el) => el.value))
+    const list = getList()
     const filtered = getFiltered()
     $('#proj-count', c.main).textContent =
       filtered.length === list.length ? `${list.length}` : `${filtered.length} / ${list.length}`
     projectRows(c, filtered, true, syncProjects)
+    if (checkedSlugs.size) {
+      for (const el of $$('[data-batch-item]', panel)) {
+        if (checkedSlugs.has(el.value)) el.checked = true
+      }
+    }
     syncBatch()
+  }
+  c.onProjectsChange = () => {
+    listMutationSeq++
+    lastSnapshot = computeSnapshot(c.projects, syncProjects)
+    syncNavCounts(c.projects)
+    redrawRows()
   }
   redrawRows()
   const loadSyncSummary = async () => {
@@ -1329,12 +1468,31 @@ export function projectList(c) {
     const data = await api('sync/status').catch(() => null)
     if (!data || !$('#proj-panel', c.main)?.isConnected) return
     syncProjects = data.Projects || {}
+    lastSnapshot = computeSnapshot(c.projects, syncProjects)
     redrawRows()
   }
   if (page === 'group') {
     loadSyncSummary()
     $('#sync-nodes', c.main).onclick = () => openSyncNodesModal(c, loadSyncSummary)
   }
+  const panel = $('#proj-panel', c.main)
+  onPageResume(panel, async () => {
+    const seq = listMutationSeq
+    const [nextProjects, syncData] = await Promise.all([
+      api('projects'),
+      page === 'group' ? api('sync/status').catch(() => null) : null,
+    ])
+    if (!panel.isConnected || seq !== listMutationSeq || $('dialog[open]')) return
+    const nextSync = page === 'group' && syncData ? syncData.Projects || {} : syncProjects
+    const nextSnap = computeSnapshot(nextProjects, nextSync)
+    c.projects = nextProjects
+    syncProjects = nextSync
+    if (nextSnap !== lastSnapshot) {
+      lastSnapshot = nextSnap
+      syncNavCounts(c.projects)
+      redrawRows()
+    }
+  })
   $('.search input', c.main).oninput = (e) => {
     keyword = e.target.value
     redrawRows()

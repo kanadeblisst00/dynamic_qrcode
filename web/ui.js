@@ -384,6 +384,7 @@ export async function api(path, method = 'GET', data) {
   const upload = data instanceof FormData
   const res = await fetch('/api/' + path, {
     method,
+    cache: 'no-store',
     headers: { 'X-YLB': '1', ...(upload ? {} : { 'Content-Type': 'application/json' }) },
     body: upload ? data : JSON.stringify(data),
   })
@@ -623,6 +624,46 @@ window.addEventListener('storage', (e) => {
     applyTheme(e.newValue, false)
   }
 })
+let resumeCleanup = null
+export function stopPageResume() {
+  if (resumeCleanup) {
+    resumeCleanup()
+    resumeCleanup = null
+  }
+}
+export function onPageResume(anchorEl, fn, minIntervalMs = 5000) {
+  stopPageResume()
+  if (!anchorEl) return
+  let lastRunAt = Date.now()
+  let running = false
+  const trigger = async () => {
+    if (!anchorEl.isConnected) return stopPageResume()
+    if (document.hidden || $('dialog[open]') || running) return
+    if (Date.now() - lastRunAt < minIntervalMs) return
+    running = true
+    lastRunAt = Date.now()
+    try {
+      await fn()
+      if (anchorEl.isConnected) lastRunAt = Date.now()
+    } catch {
+      // Background resume refresh stays silent on transient errors.
+    } finally {
+      running = false
+    }
+  }
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') trigger()
+  }
+  const onFocus = () => {
+    trigger()
+  }
+  document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('focus', onFocus)
+  resumeCleanup = () => {
+    document.removeEventListener('visibilitychange', onVisible)
+    window.removeEventListener('focus', onFocus)
+  }
+}
 window.addEventListener('unhandledrejection', (e) => {
   toast(e.reason?.message || '操作失败')
 })

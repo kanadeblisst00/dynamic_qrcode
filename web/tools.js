@@ -33,8 +33,11 @@ import {
   formatBytes,
   bindCodeCopy,
   showLightBox,
+  onPageResume,
 } from './ui.js'
 import { renderTrendSVG, bindTrendTooltips } from './analytics.js'
+
+let toolsDialogSeq = 0
 
 function grid(items, choose = false) {
   return `<div class="gallery">${items.map((a, i) => `<div class="asset">${choose ? '' : `<input type="checkbox" class="asset-check" data-batch-item value="${esc(a.ID)}" aria-label="选择素材">`}<img class="asset-thumb" data-preview="${i}" src="${esc(a.URL)}" alt="${esc(a.Name)}" loading="lazy"><div class="asset-meta"><b>${esc(a.Name)}</b><small>${formatBytes(a.Size)}</small></div><div class="actions"><button type="button" data-use="${i}">${choose ? '选择' : '复制地址'}</button>${choose ? '' : `<button type="button" data-del="${i}" aria-label="删除">${icon('trash', 15)}</button>`}</div></div>`).join('')}</div>`
@@ -119,6 +122,7 @@ async function assets(c) {
   let items = await api('assets')
   if (!c.main.isConnected) return
   let keyword = ''
+  let lastSnapshot = JSON.stringify(items || [])
   c.main.innerHTML =
     heading('素材库', 'JPG、PNG、GIF，每张至多 5 MB，单次至多 20 张。支持拖拽上传与点击预览。', uploader) +
     `<section class="panel" id="assets-panel">
@@ -183,6 +187,17 @@ async function assets(c) {
     renderAssets()
   }
   renderAssets()
+
+  onPageResume(panel, async () => {
+    const nextItems = await api('assets')
+    if (!panel.isConnected || $('dialog[open]')) return
+    const nextSnap = JSON.stringify(nextItems || [])
+    if (nextSnap !== lastSnapshot) {
+      items = nextItems
+      lastSnapshot = nextSnap
+      renderAssets()
+    }
+  })
 }
 const scopeModules = {
   ...names,
@@ -222,6 +237,7 @@ function codeBlock(title, code) {
 function apiKeys(c) {
   let keys = c.state.Keys || []
   const { Grants = [] } = c.state
+  let lastSnapshot = JSON.stringify(keys)
   const modules = (k) => [...new Set((k.Scopes || []).map((s) => scopeModules[s.split(':')[0]]))]
   const children = (k) => k.ID && keys.some((child) => child.Parent === k.ID)
   c.main.innerHTML =
@@ -263,7 +279,17 @@ POST /api/assets/batch-delete`)}</section>
     </div>`
   bindCodeCopy(c.main)
   const panel = $('#keys-panel', c.main)
+  const updateKeysCache = (nextKeys) => {
+    keys = nextKeys || []
+    c.state.Keys = keys
+    const nextSnap = JSON.stringify(keys)
+    if (nextSnap !== lastSnapshot) {
+      lastSnapshot = nextSnap
+      renderKeysList()
+    }
+  }
   function edit(k = {}) {
+    toolsDialogSeq++
     const parent = keys.find((p) => p.ID === k.Parent)
     const grants = Grants.filter((s) => !k.Parent || (!s.startsWith('keys:') && parent?.Scopes?.includes(s)))
     const sections = new Map()
@@ -405,6 +431,50 @@ POST /api/assets/batch-delete`)}</section>
     syncConds()
     count()
   }
+  async function openEditKey(id) {
+    const d = modal('编辑密钥权限', '<div class="loading">正在加载最新密钥配置…</div>', null, '', 'dialog', {
+      size: 'wide',
+    })
+    const form = $('form', d)
+    const reqSeq = ++toolsDialogSeq
+    try {
+      const freshKeys = await api('keys')
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      updateKeysCache(freshKeys)
+      const fresh = keys.find((x) => x.ID === id)
+      if (!fresh) {
+        d.close()
+        toast('密钥不存在或已被撤销')
+        return
+      }
+      edit(fresh)
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+    }
+  }
+  async function revokeKey(id, btn) {
+    if (btn?.disabled) return
+    if (btn) btn.disabled = true
+    try {
+      try {
+        const freshKeys = await api('keys')
+        if (!panel.isConnected) return
+        updateKeysCache(freshKeys)
+      } catch {}
+      const k = keys.find((x) => x.ID === id)
+      if (!k) return toast('密钥不存在或已被撤销')
+      const msg = children(k) ? `立即撤销「${k.Name}」及其全部子密钥？` : `立即撤销密钥「${k.Name}」？`
+      if (await confirmModal('撤销密钥', msg, '确认撤销')) {
+        await post('keys', { ID: k.ID })
+        toast('密钥已撤销', 'ok')
+        await c.refresh()
+      }
+    } finally {
+      if (btn?.isConnected) btn.disabled = false
+    }
+  }
   function renderKeysList() {
     const container = $('#keys-list', panel)
     if (!container?.isConnected) return
@@ -427,64 +497,79 @@ POST /api/assets/batch-delete`)}</section>
       <button class="danger" data-revoke="${esc(k.ID)}">撤销</button></div>`
         })
         .join('') || empty('还没有密钥')
-    $$('[data-edit-key]', container).forEach(
-      (el) => (el.onclick = () => edit(keys.find((x) => x.ID === el.dataset.editKey))),
-    )
-    $$('[data-revoke]', container).forEach((el) => {
-      el.onclick = async () => {
-        const k = keys.find((x) => x.ID === el.dataset.revoke)
-        if (!k) return
-        const msg = children(k) ? `立即撤销「${k.Name}」及其全部子密钥？` : `立即撤销密钥「${k.Name}」？`
-        if (await confirmModal('撤销密钥', msg, '确认撤销')) {
-          await post('keys', { ID: k.ID })
-          toast('密钥已撤销', 'ok')
-          await c.refresh()
-        }
-      }
-    })
+    $$('[data-edit-key]', container).forEach((el) => (el.onclick = () => openEditKey(el.dataset.editKey)))
+    $$('[data-revoke]', container).forEach((el) => (el.onclick = () => revokeKey(el.dataset.revoke, el)))
   }
   renderKeysList()
   $('#new').onclick = () => edit()
   $('#audit').onclick = async () => {
-    const logs = await api('audit')
-    let q = ''
-    const view = modal(
-      '最近 100 条成功操作',
-      `${logs.length ? `<div class="spread toolbar"><small id="audit-count">共 ${logs.length} 条记录</small><span class="input search">${icon('search', 16)}<input type="search" id="audit-search" placeholder="筛选操作、目标、密钥或 IP"></span></div>` : ''}<div id="audit-table"></div>`,
-      null,
-      '',
-      'dialog',
-      { size: 'wide' },
-    )
-    const drawAudit = () => {
-      const list = q
-        ? logs.filter((e) => `${e.Operation} ${e.Target} ${e.KeyID} ${e.IP}`.toLowerCase().includes(q))
-        : logs
-      const cnt = $('#audit-count', view)
-      if (cnt) cnt.textContent = list.length === logs.length ? `共 ${logs.length} 条记录` : `匹配 ${list.length} / ${logs.length} 条`
-      $('#audit-table', view).innerHTML = list.length
-        ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>操作</th><th>目标</th><th>密钥标识</th><th>来源 IP</th></tr></thead><tbody>${list
-            .map(
-              (e) =>
-                `<tr><td>${fmt(e.At)}</td><td><span class="pill info">${esc(e.Operation)}</span></td><td><b>${esc(e.Target || '-')}</b></td><td><code>${esc(e.KeyID)}</code></td><td><code>${esc(e.IP)}</code></td></tr>`,
-            )
-            .join('')}</tbody></table></div>`
-        : empty('暂无操作记录')
-    }
-    drawAudit()
-    $('#audit-search', view)?.addEventListener('input', (e) => {
-      q = e.target.value.trim().toLowerCase()
-      drawAudit()
+    const d = modal('最近 100 条成功操作', '<div class="loading">正在加载操作记录…</div>', null, '', 'dialog', {
+      size: 'wide',
     })
+    const form = $('form', d)
+    const reqSeq = ++toolsDialogSeq
+    try {
+      const logs = await api('audit')
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      let q = ''
+      const view = modal(
+        '最近 100 条成功操作',
+        `${logs.length ? `<div class="spread toolbar"><small id="audit-count">共 ${logs.length} 条记录</small><span class="input search">${icon('search', 16)}<input type="search" id="audit-search" placeholder="筛选操作、目标、密钥或 IP"></span></div>` : ''}<div id="audit-table"></div>`,
+        null,
+        '',
+        'dialog',
+        { size: 'wide' },
+      )
+      const drawAudit = () => {
+        const list = q
+          ? logs.filter((e) => `${e.Operation} ${e.Target} ${e.KeyID} ${e.IP}`.toLowerCase().includes(q))
+          : logs
+        const cnt = $('#audit-count', view)
+        if (cnt) cnt.textContent = list.length === logs.length ? `共 ${logs.length} 条记录` : `匹配 ${list.length} / ${logs.length} 条`
+        $('#audit-table', view).innerHTML = list.length
+          ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>操作</th><th>目标</th><th>密钥标识</th><th>来源 IP</th></tr></thead><tbody>${list
+              .map(
+                (e) =>
+                  `<tr><td>${fmt(e.At)}</td><td><span class="pill info">${esc(e.Operation)}</span></td><td><b>${esc(e.Target || '-')}</b></td><td><code>${esc(e.KeyID)}</code></td><td><code>${esc(e.IP)}</code></td></tr>`,
+              )
+              .join('')}</tbody></table></div>`
+          : empty('暂无操作记录')
+      }
+      drawAudit()
+      $('#audit-search', view)?.addEventListener('input', (e) => {
+        q = e.target.value.trim().toLowerCase()
+        drawAudit()
+      })
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+    }
   }
+  onPageResume(panel, async () => {
+    const freshKeys = await api('keys')
+    if (!panel.isConnected || $('dialog[open]')) return
+    updateKeysCache(freshKeys)
+  })
 }
-async function inspectMember(c, u) {
+async function inspectMember(c, u, onMissing) {
   const d = modal(`成员数据 · ${esc(u.Name)}`, '<div class="loading">正在读取成员数据…</div>', null, '', 'dialog', {
     size: 'wide',
   })
+  const form = $('form', d)
+  const reqSeq = ++toolsDialogSeq
   async function loadInspect() {
-    const data = await api('manage/user/' + u.ID)
-    if (!d.isConnected || !d.open) return
+    let data
+    try {
+      data = await api('manage/user/' + u.ID)
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+      if (/不存在/.test(error.message) && onMissing) await onMissing()
+      return
+    }
+    if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
     const sum = data.Stats?.Summary || {}
     const projs = data.Projects || []
     const visits = data.Visits || []
@@ -544,7 +629,7 @@ async function inspectMember(c, u) {
         await post('manage/projects/batch-delete', { Slugs: slugs })
         toast(`已删除 ${slugs.length} 个项目`, 'ok')
         await c.refresh()
-        await loadInspect()
+        if (reqSeq === toolsDialogSeq && form.isConnected && d.open) await loadInspect()
       })
     }
   }
@@ -558,6 +643,7 @@ async function members(c) {
   let teams = initial.Teams || []
   let userStats = initial.UserStats || {}
   let keyword = ''
+  let lastSnapshot = JSON.stringify([users, teams, userStats])
   const manage = async (op, data) => {
     await post('manage/' + op, data)
     await c.refresh()
@@ -611,6 +697,7 @@ async function members(c) {
   const membersPanel = $('#members-panel', c.main)
   const teamsPanel = $('#teams-panel', c.main)
   const user = (u = {}) => {
+    toolsDialogSeq++
     const isEdit = !!u.ID
     const pwControl = (req) =>
       `<label>${isEdit ? '新密码' : '登录密码'}<span class="input">${icon('lock', 16)}<input type="password" name="Password" autocomplete="new-password" placeholder="10 至 72 字节"${req ? ' required' : ''}><button type="button" class="icon toggle-pw" aria-label="显示或隐藏密码" aria-pressed="false">${icon('eye', 16)}</button></span></label>`
@@ -689,6 +776,7 @@ async function members(c) {
     { key: 'api', desc: '签发 API 与 MCP 密钥' },
   ]
   const team = (t = {}) => {
+    toolsDialogSeq++
     const sysDomains = c.state.Settings.Domains || []
     const isRestricted = Array.isArray(t.Domains)
     const activeMods = (t.Modules || '').split(',').filter(Boolean)
@@ -766,8 +854,106 @@ async function members(c) {
     toast(`已删除 ${ids.length} 位成员`, 'ok')
     await c.refresh()
   })
+  const applyManageData = (data) => {
+    const nextUsers = data?.Users || []
+    const nextTeams = data?.Teams || []
+    const nextStats = data?.UserStats || {}
+    const nextSnap = JSON.stringify([nextUsers, nextTeams, nextStats])
+    users = nextUsers
+    teams = nextTeams
+    userStats = nextStats
+    if (nextSnap !== lastSnapshot) {
+      lastSnapshot = nextSnap
+      renderMembersAndTeams()
+    }
+  }
+  const syncManageNow = async () => {
+    const data = await api('manage')
+    if (membersPanel.isConnected) applyManageData(data)
+    return data
+  }
+  const openEditMember = async (uid) => {
+    const d = modal('编辑成员', '<div class="loading">正在加载最新成员信息…</div>', null, '', 'dialog', {
+      size: 'medium',
+    })
+    const form = $('form', d)
+    const reqSeq = ++toolsDialogSeq
+    try {
+      await syncManageNow()
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      const fresh = users.find((x) => x.ID === uid && !x.Admin)
+      if (!fresh) {
+        d.close()
+        toast('成员不存在或不可修改')
+        return
+      }
+      user(fresh)
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+    }
+  }
+  const openNewMember = async () => {
+    const d = modal('添加成员', '<div class="loading">正在加载最新用户组…</div>', null, '', 'dialog', {
+      size: 'medium',
+    })
+    const form = $('form', d)
+    const reqSeq = ++toolsDialogSeq
+    try {
+      await syncManageNow()
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      user()
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+    }
+  }
+  const openEditTeam = async (tid) => {
+    const d = modal('用户组权限', '<div class="loading">正在加载最新用户组信息…</div>', null, '', 'dialog', {
+      size: 'wide',
+    })
+    const form = $('form', d)
+    const reqSeq = ++toolsDialogSeq
+    try {
+      const [manageData, freshSettings] = await Promise.all([api('manage'), api('settings')])
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      c.state.Settings = freshSettings
+      applyManageData(manageData)
+      const fresh = teams.find((x) => x.ID === tid)
+      if (!fresh) {
+        d.close()
+        toast('用户组不存在')
+        return
+      }
+      team(fresh)
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+    }
+  }
+  const openNewTeam = async () => {
+    const d = modal('用户组权限', '<div class="loading">正在加载可用域名…</div>', null, '', 'dialog', {
+      size: 'wide',
+    })
+    const form = $('form', d)
+    const reqSeq = ++toolsDialogSeq
+    try {
+      const freshSettings = await api('settings')
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      c.state.Settings = freshSettings
+      team()
+    } catch (error) {
+      if (reqSeq !== toolsDialogSeq || !form?.isConnected || !d.open) return
+      d.close()
+      toast(error.message)
+    }
+  }
   const renderMembersAndTeams = () => {
     if (!membersPanel.isConnected || !teamsPanel.isConnected) return
+    const checkedIds = new Set($$('[data-batch-item]:checked', membersPanel).map((el) => el.value))
     const filtered = keyword
       ? users.filter((u) => (u.Name + ' ' + u.Email).toLowerCase().includes(keyword))
       : users
@@ -775,14 +961,19 @@ async function members(c) {
       filtered.length === users.length ? `${users.length}` : `${filtered.length} / ${users.length}`
     const listEl = $('#members-list', membersPanel)
     listEl.innerHTML = renderUserRows(filtered)
+    if (checkedIds.size) {
+      for (const el of $$('[data-batch-item]', listEl)) {
+        if (checkedIds.has(el.value)) el.checked = true
+      }
+    }
     const byId = (id) => users.find((x) => x.ID === +id)
     $$('[data-inspect]', listEl).forEach((el) => {
       el.onclick = () => {
         const target = byId(el.dataset.inspect)
-        if (target) inspectMember(c, target)
+        if (target) inspectMember(c, target, syncManageNow)
       }
     })
-    $$('[data-member]', listEl).forEach((el) => (el.onclick = () => user(byId(el.dataset.member))))
+    $$('[data-member]', listEl).forEach((el) => (el.onclick = () => openEditMember(+el.dataset.member)))
     $$('[data-rm]', listEl).forEach((el) => {
       el.onclick = async () => {
         const target = byId(el.dataset.rm)
@@ -817,7 +1008,7 @@ async function members(c) {
         </div>`
       })
       .join('')
-    $$('[data-team]', teamsEl).forEach((el) => (el.onclick = () => team(teams.find((x) => x.ID === +el.dataset.team))))
+    $$('[data-team]', teamsEl).forEach((el) => (el.onclick = () => openEditTeam(+el.dataset.team)))
     $$('[data-del]', teamsEl).forEach((el) => {
       el.onclick = async () => {
         const target = teams.find((x) => x.ID === +el.dataset.del)
@@ -830,15 +1021,26 @@ async function members(c) {
     })
   }
   renderMembersAndTeams()
-  $('#new', c.main).onclick = () => user()
-  $('#team', c.main).onclick = () => team()
+  $('#new', c.main).onclick = () => openNewMember()
+  $('#team', c.main).onclick = () => openNewTeam()
   $('#member-search', membersPanel).oninput = (e) => {
     keyword = e.target.value.trim().toLowerCase()
     renderMembersAndTeams()
   }
+  onPageResume(membersPanel, async () => {
+    const data = await api('manage')
+    if (!membersPanel.isConnected || $('dialog[open]')) return
+    applyManageData(data)
+  })
 }
 function settings(c) {
   const { Settings: s, Base, SMTP, GeoDB } = c.state
+  let dirty = false
+  let lastSnapshot = JSON.stringify({
+    Domains: s.Domains || [],
+    ImageBase: s.ImageBase || '',
+    AllowRegister: !!s.AllowRegister,
+  })
   const renderDomainPreview = (list) =>
     list.length
       ? list.map((d) => `<span class="pill info">${esc(d)}</span>`).join('')
@@ -877,8 +1079,10 @@ function settings(c) {
   }
   $('#copy-base-url', c.main).onclick = () => copy(Base)
   form.oninput = (e) => {
+    dirty = true
     if (e.target.matches('textarea[name="Domains"]')) syncDomainChips()
   }
+  form.onchange = () => (dirty = true)
   bindForm(form, async (v) => {
     await post('manage/settings', {
       Settings: {
@@ -887,8 +1091,27 @@ function settings(c) {
         Domains: lines(v.Domains),
       },
     })
+    dirty = false
     await c.refresh()
     toast('配置已保存', 'ok')
+  })
+  onPageResume(form, async () => {
+    if (dirty || document.activeElement?.closest('#settings-form')) return
+    const fresh = await api('settings')
+    if (!form.isConnected || dirty || document.activeElement?.closest('#settings-form')) return
+    const nextSnap = JSON.stringify({
+      Domains: fresh.Domains || [],
+      ImageBase: fresh.ImageBase || '',
+      AllowRegister: !!fresh.AllowRegister,
+    })
+    c.state.Settings = fresh
+    if (nextSnap !== lastSnapshot) {
+      lastSnapshot = nextSnap
+      $('textarea[name="Domains"]', form).value = (fresh.Domains || []).join('\n')
+      $('input[name="ImageBase"]', form).value = fresh.ImageBase || ''
+      $('input[name="AllowRegister"]', form).checked = !!fresh.AllowRegister
+      syncDomainChips()
+    }
   })
 }
 function account(c) {

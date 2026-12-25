@@ -15,8 +15,10 @@ import {
   deltaBadge,
   themeButtonHTML,
   bindThemeToggles,
+  onPageResume,
+  stopPageResume,
 } from './ui.js'
-import { edit, projectRows, projectList, descriptions } from './projects.js'
+import { edit, projectRows, projectList, descriptions, syncNavCounts } from './projects.js'
 import { toolsPage } from './tools.js'
 import { analyticsPage, bigScreenPage, stopBigScreen, renderTrendSVG, bindTrendTooltips } from './analytics.js'
 
@@ -85,35 +87,14 @@ function auth(state, page, token) {
   })
 }
 function dashboard(c) {
-  const { user, stats, projects, allowed } = c,
-    today = stats.Days.at(-1) || { Hits: 0, Visitors: 0, Actions: 0 },
-    yesterday = stats.Days.at(-2) || { Hits: 0, Visitors: 0, Actions: 0 }
+  const { user, allowed } = c
   const modules = Object.keys(descriptions).filter(allowed)
-  const live = projects.filter(
-    (p) => !p.Disabled && (!p.Expires || p.Expires > Date.now() / 1000),
-  ).length
-  const totals = projects.reduce((n, p) => n + p.Hits, 0)
-  const metrics = [
-    ['今日访问', today.Hits, 'scan', '次', deltaBadge(today.Hits, yesterday.Hits)],
-    ['今日独立 IP', today.Visitors, 'members', '个', deltaBadge(today.Visitors, yesterday.Visitors)],
-    ['累计访问', totals, 'chart', '次', `<small class="metric-delta flat">共 ${projects.length} 个项目</small>`],
-    ['运行中项目', live, 'group', '个', `<small class="metric-delta flat">停用/过期 ${Math.max(0, projects.length - live)} 个</small>`],
-  ]
   const shortcuts = modules.slice(0, 4)
-  const quotaHint =
-    !user.Admin && (user.LinkQuota > 0 || user.MaxVisits > 0 || user.Quota > 0)
-      ? ` · 配额：${user.LinkQuota ? `总项目 ${projects.length}/${user.LinkQuota}` : '总项目不限'}${user.MaxVisits ? ` · 单项目上限 ${user.MaxVisits} 次` : ''}${user.Quota ? ` · 群活码上限 ${user.Quota} 个` : ''}`
-      : ''
   let period = '7'
   let metric = 'Hits'
-  c.main.innerHTML = `<section class="hero"><div><div class="eyebrow"><i></i> 实时运行中 · 调度概览</div><h1>你好，${esc(user.Name)}</h1><p>${projects.length ? `当前托管 ${projects.length} 个路由项目，今日已调度 ${today.Hits} 次访问${quotaHint}。` : '从创建第一个活码或短链接开始' + quotaHint + '。'}</p>
- <div class="hero-actions">${modules.length ? `<button id="new">${icon('plus')} 新建项目</button>` : ''}<a class="btn ghost-btn" href="#screen">${icon('screen', 16)} 数据大屏</a><a class="btn ghost-btn" href="#analytics">${icon('analytics', 16)} 访问统计</a></div></div><img src="/web/orbit.svg" alt=""></section>
- <div class="metrics">${metrics.map(([title, n, k, u, sub], i) => `<section class="panel metric-c${i % 4}"><div class="metric-head"><small>${title}</small>${badge(k, i)}</div><strong>${n.toLocaleString()} <em>${u}</em></strong>${sub}</section>`).join('')}</div>
- <div class="overview"><section class="panel trend"><div class="spread toolbar"><h2>访问趋势</h2><div class="actions"><div class="segments" id="home-metric"><button data-metric="Hits" class="selected">访问</button><button data-metric="Visitors">独立 IP</button><button data-metric="Actions">互动</button></div><div class="segments" id="home-range"><button data-range="24">今天</button><button class="selected" data-range="7">7 天</button><button data-range="30">30 天</button></div></div></div><div class="legend"><i></i><span id="home-legend">访问次数</span></div><div id="chart">${renderTrendSVG(stats, period, metric)}</div></section>
- <section class="panel quick"><h2>快捷创建</h2>${shortcuts.map((k, i) => `<button data-create="${k}">${badge(k, i)}<span>${names[k]}<small>${descriptions[k]}</small></span>${icon('arrow', 17)}</button>`).join('') || empty('暂无创建权限')}</section></div>
- <section class="panel recent"><div class="spread"><h2>最近更新</h2><small>最近 5 个项目</small></div><div id="rows"></div></section>`
-  projectRows(c, projects.slice(0, 5))
-  bindTrendTooltips(c.main)
+  let homeMutationSeq = 0
+  let lastSnapshot = JSON.stringify([c.projects || [], c.stats || null])
+
   const openCreator = () => {
     const d = modal(
       '新建项目',
@@ -125,44 +106,101 @@ function dashboard(c) {
     )
     $$('[data-create]', d).forEach((el) => (el.onclick = () => edit(c, el.dataset.create)))
   }
-  if ($('#new')) $('#new').onclick = openCreator
-  if (!projects.length && modules.length) {
-    $('#rows', c.main).innerHTML = `${empty('还没有托管项目', '点击上方「新建项目」或右侧快捷创建，一分钟完成路由配置。')}<div class="empty-actions"><button type="button" class="primary" id="empty-create">${icon('plus', 16)}立即创建第一个项目</button></div>`
-    $('#empty-create', c.main).onclick = openCreator
-  }
-  const redrawTrend = () => {
-    $('#home-legend').textContent =
+
+  const drawDashboard = () => {
+    if (!c.main.isConnected) return
+    const { stats, projects } = c
+    const today = stats.Days.at(-1) || { Hits: 0, Visitors: 0, Actions: 0 }
+    const yesterday = stats.Days.at(-2) || { Hits: 0, Visitors: 0, Actions: 0 }
+    const live = projects.filter(
+      (p) => !p.Disabled && (!p.Expires || p.Expires > Date.now() / 1000),
+    ).length
+    const totals = projects.reduce((n, p) => n + p.Hits, 0)
+    const metrics = [
+      ['今日访问', today.Hits, 'scan', '次', deltaBadge(today.Hits, yesterday.Hits)],
+      ['今日独立 IP', today.Visitors, 'members', '个', deltaBadge(today.Visitors, yesterday.Visitors)],
+      ['累计访问', totals, 'chart', '次', `<small class="metric-delta flat">共 ${projects.length} 个项目</small>`],
+      ['运行中项目', live, 'group', '个', `<small class="metric-delta flat">停用/过期 ${Math.max(0, projects.length - live)} 个</small>`],
+    ]
+    const quotaHint =
+      !user.Admin && (user.LinkQuota > 0 || user.MaxVisits > 0 || user.Quota > 0)
+        ? ` · 配额：${user.LinkQuota ? `总项目 ${projects.length}/${user.LinkQuota}` : '总项目不限'}${user.MaxVisits ? ` · 单项目上限 ${user.MaxVisits} 次` : ''}${user.Quota ? ` · 群活码上限 ${user.Quota} 个` : ''}`
+        : ''
+    const legendText =
       period === '24' || metric === 'Hits' ? '访问次数' : metric === 'Visitors' ? '独立 IP' : '互动次数'
-    $('#chart').innerHTML = renderTrendSVG(stats, period, period === '24' ? 'Hits' : metric)
-    bindTrendTooltips($('#chart', c.main))
-  }
-  $$('#home-range [data-range]').forEach(
-    (el) =>
-      (el.onclick = () => {
-        $('#home-range .selected').classList.remove('selected')
-        el.classList.add('selected')
-        period = el.dataset.range
-        redrawTrend()
-      }),
-  )
-  $$('#home-metric [data-metric]').forEach(
-    (el) =>
-      (el.onclick = () => {
-        $('#home-metric .selected').classList.remove('selected')
-        el.classList.add('selected')
-        metric = el.dataset.metric
-        if (period === '24') {
-          period = '7'
+
+    c.main.innerHTML = `<section class="hero"><div><div class="eyebrow"><i></i> 实时运行中 · 调度概览</div><h1>你好，${esc(user.Name)}</h1><p>${projects.length ? `当前托管 ${projects.length} 个路由项目，今日已调度 ${today.Hits} 次访问${quotaHint}。` : '从创建第一个活码或短链接开始' + quotaHint + '。'}</p>
+ <div class="hero-actions">${modules.length ? `<button id="new">${icon('plus')} 新建项目</button>` : ''}<a class="btn ghost-btn" href="#screen">${icon('screen', 16)} 数据大屏</a><a class="btn ghost-btn" href="#analytics">${icon('analytics', 16)} 访问统计</a></div></div><img src="/web/orbit.svg" alt=""></section>
+ <div class="metrics">${metrics.map(([title, n, k, u, sub], i) => `<section class="panel metric-c${i % 4}"><div class="metric-head"><small>${title}</small>${badge(k, i)}</div><strong>${n.toLocaleString()} <em>${u}</em></strong>${sub}</section>`).join('')}</div>
+ <div class="overview"><section class="panel trend"><div class="spread toolbar"><h2>访问趋势</h2><div class="actions"><div class="segments" id="home-metric"><button data-metric="Hits" class="${metric === 'Hits' ? 'selected' : ''}">访问</button><button data-metric="Visitors" class="${metric === 'Visitors' ? 'selected' : ''}">独立 IP</button><button data-metric="Actions" class="${metric === 'Actions' ? 'selected' : ''}">互动</button></div><div class="segments" id="home-range"><button data-range="24" class="${period === '24' ? 'selected' : ''}">今天</button><button class="${period === '7' ? 'selected' : ''}" data-range="7">7 天</button><button data-range="30" class="${period === '30' ? 'selected' : ''}">30 天</button></div></div></div><div class="legend"><i></i><span id="home-legend">${legendText}</span></div><div id="chart">${renderTrendSVG(stats, period, period === '24' ? 'Hits' : metric)}</div></section>
+ <section class="panel quick"><h2>快捷创建</h2>${shortcuts.map((k, i) => `<button data-create="${k}">${badge(k, i)}<span>${names[k]}<small>${descriptions[k]}</small></span>${icon('arrow', 17)}</button>`).join('') || empty('暂无创建权限')}</section></div>
+ <section class="panel recent"><div class="spread"><h2>最近更新</h2><small>最近 5 个项目</small></div><div id="rows"></div></section>`
+    projectRows(c, projects.slice(0, 5))
+    bindTrendTooltips(c.main)
+    if ($('#new')) $('#new').onclick = openCreator
+    if (!projects.length && modules.length) {
+      $('#rows', c.main).innerHTML = `${empty('还没有托管项目', '点击上方「新建项目」或右侧快捷创建，一分钟完成路由配置。')}<div class="empty-actions"><button type="button" class="primary" id="empty-create">${icon('plus', 16)}立即创建第一个项目</button></div>`
+      $('#empty-create', c.main).onclick = openCreator
+    }
+    const redrawTrend = () => {
+      $('#home-legend').textContent =
+        period === '24' || metric === 'Hits' ? '访问次数' : metric === 'Visitors' ? '独立 IP' : '互动次数'
+      $('#chart').innerHTML = renderTrendSVG(c.stats, period, period === '24' ? 'Hits' : metric)
+      bindTrendTooltips($('#chart', c.main))
+    }
+    $$('#home-range [data-range]').forEach(
+      (el) =>
+        (el.onclick = () => {
           $('#home-range .selected').classList.remove('selected')
-          $('#home-range [data-range="7"]').classList.add('selected')
-        }
-        redrawTrend()
-      }),
-  )
-  $$('[data-create]', c.main).forEach((el) => (el.onclick = () => edit(c, el.dataset.create)))
+          el.classList.add('selected')
+          period = el.dataset.range
+          redrawTrend()
+        }),
+    )
+    $$('#home-metric [data-metric]').forEach(
+      (el) =>
+        (el.onclick = () => {
+          $('#home-metric .selected').classList.remove('selected')
+          el.classList.add('selected')
+          metric = el.dataset.metric
+          if (period === '24') {
+            period = '7'
+            $('#home-range .selected').classList.remove('selected')
+            $('#home-range [data-range="7"]').classList.add('selected')
+          }
+          redrawTrend()
+        }),
+    )
+    $$('[data-create]', c.main).forEach((el) => (el.onclick = () => edit(c, el.dataset.create)))
+  }
+
+  c.onProjectsChange = () => {
+    homeMutationSeq++
+    lastSnapshot = JSON.stringify([c.projects || [], c.stats || null])
+    syncNavCounts(c.projects)
+    if (!$('#rows', c.main)?.isConnected || !c.projects.length) return
+    projectRows(c, c.projects.slice(0, 5))
+  }
+
+  drawDashboard()
+
+  onPageResume(c.main, async () => {
+    const seq = homeMutationSeq
+    const [nextProjects, nextStats] = await Promise.all([api('projects'), api('stats?lite=1')])
+    if (!c.main.isConnected || seq !== homeMutationSeq || $('dialog[open]')) return
+    const nextSnap = JSON.stringify([nextProjects || [], nextStats || null])
+    c.projects = nextProjects
+    c.stats = nextStats
+    if (nextSnap !== lastSnapshot) {
+      lastSnapshot = nextSnap
+      syncNavCounts(c.projects)
+      drawDashboard()
+    }
+  })
 }
 async function render() {
   stopBigScreen()
+  stopPageResume()
   setDrawer(false)
   const id = ++generation
   let [page, token] = location.hash.slice(1).split('/')
@@ -261,6 +299,7 @@ async function render() {
 }
 window.onhashchange = () => {
   stopBigScreen()
+  stopPageResume()
   $$('dialog[open]').forEach((d) => d.close())
   window.scrollTo(0, 0)
   render()

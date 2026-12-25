@@ -17,6 +17,7 @@ import {
   csvCell,
   themeButtonHTML,
   bindThemeToggles,
+  onPageResume,
 } from './ui.js'
 
 let gradSeq = 0
@@ -263,7 +264,20 @@ export async function analyticsPage(c) {
   }
   let reqSeq = 0
   let visitSeq = 0
+  let lastStatsJson = ''
+  let lastVisitsJson = ''
   const members = await loadMembers(c)
+  if (!c.main.isConnected) return
+
+  const hasPendingFilterDraft = () => {
+    const form = $('#visit-filters', c.main)
+    if (!form) return false
+    if (document.activeElement?.closest('#visit-filters')) return true
+    const fd = new FormData(form)
+    return ['ip', 'slug', 'province', 'device', 'app'].some(
+      (k) => String(fd.get(k) || '').trim() !== state.filters[k],
+    )
+  }
 
   const activeFilterCount = () => Object.values(state.filters).filter((v) => String(v || '').trim() !== '').length
 
@@ -387,6 +401,7 @@ export async function analyticsPage(c) {
     )
     const panel = $('#visits-panel', c.main)
     if (seq !== visitSeq || !panel?.isConnected) return
+    lastVisitsJson = JSON.stringify(visits)
     panel.innerHTML = renderVisitsPanel(visits)
     bindVisitsPanel(visits)
   }
@@ -422,8 +437,10 @@ export async function analyticsPage(c) {
     }
   }
 
-  async function drawAll() {
+  async function drawAll(silent = false) {
     const seq = ++reqSeq
+    if (!silent) visitSeq++
+    const vSeq = visitSeq
     const [stats, visits] = await Promise.all([
       api('stats' + buildQuery({ days: state.days, ...scopeParams(state) })),
       api(
@@ -437,7 +454,15 @@ export async function analyticsPage(c) {
           }),
       ),
     ])
-    if (seq !== reqSeq || !c.main.isConnected) return
+    if (seq !== reqSeq || vSeq !== visitSeq || !c.main.isConnected) return
+    const nextStatsJson = JSON.stringify(stats)
+    const nextVisitsJson = JSON.stringify(visits)
+    if (silent) {
+      if (hasPendingFilterDraft() || $('dialog[open]')) return
+      if (nextStatsJson === lastStatsJson && nextVisitsJson === lastVisitsJson) return
+    }
+    lastStatsJson = nextStatsJson
+    lastVisitsJson = nextVisitsJson
     const sum = stats.Summary || {}
     const regionItems = regionItemsFor(stats, state.regionTab)
     const legendText = (p, m) =>
@@ -633,6 +658,10 @@ export async function analyticsPage(c) {
     }
   }
   await drawAll()
+  onPageResume(c.main, async () => {
+    if (hasPendingFilterDraft()) return
+    await drawAll(true)
+  })
 }
 
 let clockTimer = null
