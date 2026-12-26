@@ -3,6 +3,16 @@
 .gitignore
 .env
 .env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.dump
+*.sql.gz
+backups/
+dynamic_qrcode
+dynamic_qrcode.exe
+ylb.exe
 .DS_Store
 artifacts/
 data/
